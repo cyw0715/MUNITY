@@ -92,7 +92,7 @@ async function commit(rows) {
   const motion_id = store.activeMotion?.id ?? null
   try {
     if (rows.some(c => c.count) || new Set(rows.map(c => c.key)).size !== rows.length) {
-      await ElMessageBox.confirm('包含已在名单或重复的条目，仍要追加吗？', '重复确认')
+      await ElMessageBox.confirm('包含已在名单或重复的条目，仍要追加吗？', '重复确认',{confirmButtonText:'确定',cancelButtonText:'取消'})
     }
     await api.post('/api/staff/speakers/batch', { committee_id:data.value.committee_id, motion_id,
       entries: rows.map(c => ({ delegation_id:c.group, delegate_id:c.person })) })

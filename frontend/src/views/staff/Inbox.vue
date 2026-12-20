@@ -142,7 +142,7 @@ async function act(action){
   const next=rows.value[index.value+1]?.key
   busy.value=true
   try {
-    if(chosen.length>1 || action==='reply') await ElMessageBox.confirm('确定对选定的 '+chosen.length+' 项执行操作？'+(action==='reply'?' 每位发件人都会收到同一条回复。':''),'确认处理')
+    if(chosen.length>1 || action==='reply') await ElMessageBox.confirm('确定对选定的 '+chosen.length+' 项执行操作？'+(action==='reply'?' 每位发件人都会收到同一条回复。':''),'确认处理',{confirmButtonText:'确定',cancelButtonText:'取消'})
     await api.post('/api/staff/inbox',body)
     selected.value=[]
     if(['approve','simulate','reject','reply'].includes(action)){focus.value=next || ''; note.value=''}

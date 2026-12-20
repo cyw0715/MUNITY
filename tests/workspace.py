@@ -117,6 +117,8 @@ def test():
     def action(who, op, tasks, status=200, message="收到"):
         return request(who, "POST", "staff/inbox", status, json=dict(committee_id=cid, targets=tasks, action=op, note=message))
 
+    group_name = opts["groups"][0]["name"]
+    assert items("document")[0]["sender"].count(group_name) == 1
     msgs = items("message")
     action(s, "claim", msgs)
     action(b, "claim", msgs, 409)

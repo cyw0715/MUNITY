@@ -72,3 +72,4 @@ tests/*checks.json
 tests/routes.csv
 .ruff_cache/
 backend/staging/
+/frontend/public/assets/speech/

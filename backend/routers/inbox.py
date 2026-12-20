@@ -77,6 +77,14 @@ def completed(kind, row, review):
     return bool(review and review.decision)
 
 
+def sender_label(group, drafter):
+    if not drafter or drafter == group:
+        return group
+    if drafter.startswith(group + " · "):
+        return drafter
+    return f"{group} · {drafter}"
+
+
 @router.get("/staff/inbox")
 def inbox(user: User = Depends(staff), db: Session = Depends(get_db)):
     cid = get_staff_committee(user)
@@ -94,7 +102,7 @@ def inbox(user: User = Depends(staff), db: Session = Depends(get_db)):
                           title=getattr(row, "title", title), content=row.content or "",
                           attachment=getattr(row, "file_path", None), secrecy=getattr(row, "secrecy", None),
                           sender=row.label if kind == "message" else
-                          f"{groups.get(row.delegation_id, '未知')} · {row.drafter}"))
+                          sender_label(groups.get(row.delegation_id, "未知"), row.drafter)))
     return dict(committee_id=cid, username=user.username, items=items)
 
 

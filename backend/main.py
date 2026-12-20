@@ -311,7 +311,19 @@ def committee_logo(committee_id: int):
 # 静态文件目录
 FRONTEND_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "frontend", "dist")
 
-# 挂载静态文件
+
+@app.get("/api/speech/vosk-worker-0.0.8.js", include_in_schema=False)
+def speech_worker():
+    # Only this isolated Emscripten worker generates JS bindings. The document
+    # keeps its existing script policy, including behind the static reverse proxy.
+    path = os.path.join(FRONTEND_DIR, "assets", "speech", "vosk-worker-0.0.8.js")
+    if not os.path.isfile(path):
+        return JSONResponse({"detail": "Speech worker unavailable"}, status_code=404)
+    return FileResponse(path, media_type="text/javascript", headers={
+        "Content-Security-Policy": "default-src 'none'; script-src 'unsafe-eval'; connect-src 'self'",
+    })
+
+
 if os.path.exists(FRONTEND_DIR):
     app.mount("/assets", StaticFiles(directory=os.path.join(FRONTEND_DIR, "assets")), name="assets")
 

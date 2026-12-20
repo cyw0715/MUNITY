@@ -160,7 +160,7 @@ const formats = {docx:'Word',xlsx:'Excel',pdf:'PDF'}
 async function download(fmt) {
   const full = internal.value
   if (full) {
-    try { await ElMessageBox.confirm('此报告含非公开会务信息，仅限内部保管，确认导出？','内部报告') }
+    try { await ElMessageBox.confirm('此报告含非公开会务信息，仅限内部保管，确认导出？','内部报告',{confirmButtonText:'确定',cancelButtonText:'取消'}) }
     catch { return }
   }
   exporting.value = fmt

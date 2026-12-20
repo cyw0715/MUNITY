@@ -61,6 +61,7 @@ if [[ -d "$repo/frontend/public" ]]; then cp -R "$repo/frontend/public" "$releas
 python3 -m venv "$release/venv"
 "$release/venv/bin/python" -m pip install -r "$release/backend/requirements.txt"
 "$release/venv/bin/python" -m pip check
+python3 "$repo/deploy/prepare_speech.py" --output "$release/frontend/public/assets/speech"
 (cd "$release/frontend" && npm ci --ignore-scripts --no-fund --no-audit && npm run build)
 test -s "$release/frontend/dist/index.html"
 unit=/etc/systemd/system/munity.service

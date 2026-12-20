@@ -28,6 +28,7 @@ jobs:
       - run: python tests/check.py
       - run: python tests/workspace.py
       - run: node tests/queue.mjs
+      - run: node tests/speech.mjs
       - run: npm ci --prefix frontend --ignore-scripts
       - run: node tests/ui-inventory.cjs
       - run: node tests/store-check.cjs
