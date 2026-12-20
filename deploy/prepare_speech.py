@@ -48,12 +48,15 @@ def build(cache, output):
             for before, after in (
                 (b"this.Vosk.FS.mount(this.Vosk.IDBFS, {}, storagePath);", b""),
                 (b"this.model.delete();", b"this.model?.delete();"),
+                (b"bytesWritten=bytesWritten+value.length;",
+                 b"bytesWritten+=value.length;"
+                 b"self.postMessage({event:'progress',loaded:bytesWritten,total:length});"),
             ):
                 if source.count(before) != 1:
                     raise ValueError("Unexpected speech worker format")
                 source = source.replace(before, after)
             (output / worker).write_bytes(b"/* MUNITY: HTTP cache and cleanup changes. See NOTICE.txt */\n" + source)
-            factory = f"function WorkerFactory() {{ return new Worker('/api/speech/{worker}'); }}"
+            factory = f"function WorkerFactory() {{ return new Worker('/api/speech/{worker}?rev=2'); }}"
             notice = b"/* MUNITY: moved bundled worker to a same-origin file. See NOTICE.txt */\n"
             (output / "vosk-0.0.8.js").write_bytes(notice + prefix + factory.encode() + suffix)
     for name, digest in MODELS.items():

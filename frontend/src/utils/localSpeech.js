@@ -10,7 +10,7 @@ let library
 function loadLibrary() {
   if (!library) library = new Promise((resolve, reject) => {
     const script = document.createElement('script')
-    script.src = '/assets/speech/vosk-0.0.8.js'
+    script.src = '/assets/speech/vosk-0.0.8.js?rev=2'
     script.onload = () => window.Vosk ? resolve(window.Vosk) : reject()
     script.onerror = reject
     document.head.append(script)
@@ -41,8 +41,9 @@ export function localSpeech(lang, { status, partial, result, error, end }) {
     closed = true
     clearTimeout(timeout)
     releaseAudio()
-    decoder?.remove()
-    model?.terminate()
+    // The pinned library's graceful close is queued behind model loading.
+    // Terminate this session's dedicated worker immediately, including its fetch.
+    model?.worker.terminate()
   }
   function finish() {
     abort()
@@ -105,14 +106,26 @@ export function localSpeech(lang, { status, partial, result, error, end }) {
     }
   }
   async function start() {
-    status('正在加载本地语音模型，准备好后再发言…')
-    timeout = setTimeout(() => fail(failed), 120000)
+    status('正在加载本地识别程序，准备好后再发言…')
+    function heartbeat() {
+      clearTimeout(timeout)
+      timeout = setTimeout(() => fail('语音资源下载停滞，请检查网络后重试'), 120000)
+    }
+    heartbeat()
     try {
       context = new AudioContext({ sampleRate: 16000 })
       const [Vosk] = await Promise.all([loadLibrary(), context.resume(), context.audioWorklet.addModule(processorUrl)])
       if (closed) return
       const url = new URL('/assets/speech/' + models[lang] + '.tar.gz', location.origin)
       model = new Vosk.Model(url.href, -2)
+      heartbeat()
+      model.worker.addEventListener('error', () => fail(failed))
+      model.on('progress', ({ loaded, total }) => {
+        if (closed || stream) return
+        heartbeat()
+        const size = total ? Math.floor(loaded * 100 / total) + '%' : (loaded / 1048576).toFixed(1) + ' MB'
+        status(loaded === total ? '模型已下载，正在初始化…' : '正在下载语音模型 ' + size + '，请稍候…')
+      })
       model.on('error', () => fail(failed))
       model.on('load', e => e.result ? listen() : fail(failed))
     } catch { fail(failed) }

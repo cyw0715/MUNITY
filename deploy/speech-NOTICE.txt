@@ -7,7 +7,7 @@ https://alphacephei.com/vosk/models
 
 Distributed under the Apache License 2.0, reproduced below.
 MUNITY extracts the bundled worker, uses HTTP caching instead of an
-IndexedDB mount, guards cleanup after failed loads, and repackages
+IndexedDB mount, reports download progress, guards failed loads and repackages
 the unmodified model files into tar.gz archives.
 
                                  Apache License

@@ -320,6 +320,7 @@ def speech_worker():
     if not os.path.isfile(path):
         return JSONResponse({"detail": "Speech worker unavailable"}, status_code=404)
     return FileResponse(path, media_type="text/javascript", headers={
+        "Cache-Control": "public, max-age=86400",
         "Content-Security-Policy": "default-src 'none'; script-src 'unsafe-eval'; connect-src 'self'",
     })
 
