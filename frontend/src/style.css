@@ -318,3 +318,53 @@ html, body, #app {
   color: #64748b;
   margin-top: 4px;
 }
+
+.sidebar-menu .el-divider--horizontal { width: calc(100% - 24px); }
+
+/* 窄屏共用导航。保留菜单项和通知标记，横向滑动只发生在菜单内。 */
+@media (max-width: 800px) {
+  #app :is(.admin-layout, .staff-layout, .delegate-layout) {
+    flex-direction: column;
+    height: 100dvh;
+  }
+  #app .sidebar {
+    width: 100%;
+    min-width: 0;
+    flex: none;
+    flex-direction: row;
+    align-items: center;
+  }
+  #app .sidebar-brand { padding: 0 8px; border: 0; }
+  #app .sidebar :is(.brand-text, .el-divider) { display: none; }
+  #app .sidebar-menu {
+    display: flex;
+    min-width: 0;
+    padding: 2px 0;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+  }
+  #app .sidebar-menu .el-menu-item { flex: none; margin: 2px; gap: 4px; }
+  #app .main-area { min-height: 0; }
+  #app .topbar { padding: 0 12px; min-height: 50px; height: 50px; }
+  #app .topbar-left { min-width: 0; gap: 6px; }
+  #app .topbar-left :is(.committee-badge, .committee-switcher) {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  #app .topbar-right { flex: none; gap: 0; }
+  #app .user-name { max-width: 20vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #app .main-area > .content { padding: 12px 12px 36px; }
+  #app .home-page :is(.stat-grid, .monitor-grid) {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+    gap: 12px;
+  }
+}
+
+@media (max-width: 600px) {
+  #app :is(.staff-layout, .delegate-layout) .topbar .el-breadcrumb { display: none; }
+  #app .delegate-layout .home-page .info-grid { flex-wrap: wrap; gap: 12px 24px; overflow-wrap: anywhere; }
+  #app .admin-layout .monitor-controls { flex-wrap: wrap; }
+  .el-dialog { max-width: calc(100vw - 24px); }
+}

@@ -8,7 +8,7 @@
       </template>
 
       <el-table :data="agendaItems" style="width: 100%" row-key="id" :tree-props="{ children: 'children' }" default-expand-all>
-        <el-table-column prop="title" label="议程标题" min-width="300">
+        <el-table-column prop="title" label="议程标题" min-width="160">
           <template #default="{ row }">
             <span :style="{ paddingLeft: (row.level - 1) * 20 + 'px' }">
               <el-tag size="small" :type="getLevelType(row.level)" style="margin-right: 8px">L{{ row.level }}</el-tag>
