@@ -22,7 +22,7 @@
           <el-icon><Folder /></el-icon>
           <span>提交文件</span>
         </el-menu-item>
-        <el-menu-item index="/delegate/agenda">
+        <el-menu-item v-if="hasFeature('agenda')" index="/delegate/agenda">
           <el-icon><List /></el-icon>
           <span>议程单</span>
         </el-menu-item>
@@ -99,6 +99,11 @@
 </template>
 
 <script setup>
+import {
+  ElAvatar, ElBreadcrumb, ElBreadcrumbItem, ElButton, ElDivider,
+  ElDropdown, ElDropdownItem, ElDropdownMenu, ElIcon, ElMenu,
+  ElMenuItem, ElTooltip
+} from 'element-plus'
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore } from '../../stores/auth'
@@ -165,10 +170,12 @@ const onWsAsyncMessage = () => { notifications.value.messages = true }
 const onWsDocumentsChanged = () => { notifications.value.endorsements = true }
 const onWsEndorsementNew = () => { notifications.value.endorsements = true }
 
+let disposed = false
 onMounted(async () => {
   document.addEventListener('fullscreenchange', handleFullscreenChange)
   try {
     const { data } = await api.get('/api/delegate/me')
+    if (disposed) return
     delegationName.value = data.delegation_name
     setCommitteeFeatures(data.committee_features, authStore.user?.id)
     brandIcon.value = data.logo_icon || ''
@@ -176,9 +183,11 @@ onMounted(async () => {
     brandTitle.value = data.display_title || ''
     brandCommitteeId.value = data.committee_id || null
   } catch (e) {}
+  if (disposed) return
   startPolling()
   // WS 实时闪烁通知
   import('../../composables/useWebSocket').then(({ useWebSocket }) => {
+    if (disposed) return
     wsRef = useWebSocket()
     wsRef.on('new_async_message', onWsAsyncMessage)
     wsRef.on('documents_changed', onWsDocumentsChanged)
@@ -188,6 +197,7 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  disposed = true
   document.removeEventListener('fullscreenchange', handleFullscreenChange)
   stopPolling()
   if (wsRef && wsHandlersRegistered) {

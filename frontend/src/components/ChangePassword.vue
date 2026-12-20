@@ -19,8 +19,11 @@
 </template>
 
 <script setup>
+import {
+  ElButton, ElDialog, ElForm, ElFormItem, ElInput,
+  ElMessage
+} from 'element-plus'
 import { ref } from 'vue'
-import { ElMessage } from 'element-plus'
 import api from '../api'
 
 const visible = ref(false)

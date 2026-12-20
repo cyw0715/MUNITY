@@ -142,8 +142,12 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, nextTick } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import {
+  ElButton, ElButtonGroup, ElCard, ElDialog, ElForm,
+  ElFormItem, ElIcon, ElInput, ElMessage, ElMessageBox,
+  ElOption, ElSelect, ElTable, ElTableColumn, ElTag
+} from 'element-plus'
+import { ref, computed, onMounted, onUnmounted, nextTick } from 'vue'
 import api from '../../api'
 import { Rank, FolderOpened, Folder } from '@element-plus/icons-vue'
 
@@ -234,35 +238,37 @@ function buildTree(items) {
 
 // === 拖拽排序（SortableJS） ===
 
+function moveSubtree(flat, start, target) {
+  if (!flat[start] || flat[start].level !== flat[target]?.level) return null
+  const end = i => {
+    let j = i + 1
+    while (j < flat.length && flat[j].level > flat[i].level) j++
+    return j
+  }
+  const index = start < target ? end(target) : target
+  const items = flat.slice()
+  const group = items.splice(start, end(start) - start)
+  items.splice(start < target ? index - group.length : index, 0, ...group)
+  return items
+}
+
 function initSortable() {
   import('sortablejs').then(({ default: Sortable }) => {
     destroySortable()
-    const el = document.querySelector('.el-table__body-wrapper tbody')
+    const el = tableRef.value?.$el.querySelector('.el-table__body-wrapper tbody')
     if (!el) return
     sortableInstance = new Sortable(el, {
       handle: '.drag-handle',
       animation: 200,
       ghostClass: 'drag-ghost',
       onEnd: async function (evt) {
-        // 从旧列表取拖拽的条目（带子节点）
-        const draggedId = parseInt(evt.item.dataset.rowKey)
-        const oldIndex = evt.oldIndex
-        const newIndex = evt.newIndex
+        const flat = flattenDataRef(agendaItems.value)
+        const { oldIndex, newIndex } = evt
         if (oldIndex === newIndex) return
-
-        // 读取当前扁平列表（从 DOM row-key）
-        const rows = el.querySelectorAll('tr')
-        const idOrder = []
-        for (const row of rows) {
-          const id = parseInt(row.dataset.rowKey)
-          if (!isNaN(id)) idOrder.push(id)
-        }
-
-        // 从当前树结构中提取完整的扁平数据（包括子节点结构）
-        const allFlat = flattenDataRef(agendaItems.value)
-
-        // 新的顺序
-        const reordered = idOrder.map(id => allFlat.find(i => i.id === id)).filter(Boolean)
+        // Restore the DOM before Vue renders the new tree.
+        el.insertBefore(evt.item, el.children[oldIndex + (newIndex < oldIndex ? 1 : 0)] || null)
+        const reordered = moveSubtree(flat, oldIndex, newIndex)
+        if (!reordered) return ElMessage.warning('请在同一层级拖动，或先调整层级')
         await submitReorder(reordered)
       }
     })
@@ -392,7 +398,7 @@ async function handleAdd() {
   try {
     const level = computedLevel.value
     const order = flatAgendaItems.value.length
-    await api.post('/api/staff/agenda', { title: addForm.value.title, level, order })
+    await api.post('/api/staff/agenda', { title: addForm.value.title, parent_id: addForm.value.parent_id || null, level, order })
     ElMessage.success('添加成功')
     addDialogVisible.value = false
     loadAgenda()
@@ -425,7 +431,16 @@ async function handleDelete(item) {
   }
 }
 
-onMounted(loadAgenda)
+import { useWebSocket } from '../../composables/useWebSocket'
+const ws = useWebSocket()
+onMounted(() => {
+  ws.on('agenda_changed', loadAgenda)
+  loadAgenda()
+})
+onUnmounted(() => {
+  ws.off('agenda_changed', loadAgenda)
+  destroySortable()
+})
 </script>
 
 <style scoped>

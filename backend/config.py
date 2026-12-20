@@ -2,8 +2,12 @@ import os
 import secrets
 import sys
 
+from pathlib import Path
+
+DATA_DIR = Path(os.getenv("MUNITY_DATA_DIR") or Path(__file__).resolve().parent).resolve()
+DATA_DIR.mkdir(parents=True, exist_ok=True)
 # 数据库配置
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./mun_os.db")
+DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///" + (DATA_DIR / "mun_os.db").as_posix())
 
 # JWT 配置
 # 生产环境必须显式设置 SECRET_KEY；开发/本地若未设置则生成一次性随机密钥并告警

@@ -30,7 +30,7 @@ const routes = [
       { path: '', name: 'StaffHome', component: () => import('../views/staff/Home.vue') },
       { path: 'delegates', name: 'StaffDelegates', component: () => import('../views/staff/Delegates.vue') },
       { path: 'delegations', name: 'StaffDelegations', component: () => import('../views/staff/Delegations.vue') },
-      { path: 'agenda', name: 'StaffAgenda', component: () => import('../views/staff/Agenda.vue') },
+      { path: 'agenda', name: 'StaffAgenda', component: () => import('../views/staff/Agenda.vue'), meta: { feature: 'agenda' } },
       { path: 'rollcall', name: 'StaffRollCall', component: () => import('../views/staff/RollCall.vue') },
       { path: 'meeting', name: 'StaffMeeting', component: () => import('../views/staff/Meeting.vue') },
       { path: 'vote', name: 'StaffVote', component: () => import('../views/staff/Vote.vue') },
@@ -42,7 +42,7 @@ const routes = [
       { path: 'updates', name: 'StaffUpdates', component: () => import('../views/staff/Updates.vue'), meta: { feature: 'updates' } },
       { path: 'records', name: 'StaffRecords', component: () => import('../views/staff/Records.vue') },
       { path: 'archive', name: 'StaffArchive', component: () => import('../views/staff/Archive.vue') },
-      { path: 'timeline', name: 'StaffTimeline', component: () => import('../views/staff/Timeline.vue') }
+      { path: 'timeline', name: 'StaffTimeline', component: () => import('../views/staff/Timeline.vue'), meta: { feature: 'timeline' } }
     ]
   },
   // 代表端
@@ -69,7 +69,7 @@ const routes = [
         props: { mode: 'document' },
       },
       { path: 'async-messages', name: 'DelegateAsyncMessages', component: () => import('../views/delegate/AsyncMessages.vue'), meta: { feature: 'updates' } },
-      { path: 'agenda', name: 'DelegateAgenda', component: () => import('../views/delegate/Agenda.vue') },
+      { path: 'agenda', name: 'DelegateAgenda', component: () => import('../views/delegate/Agenda.vue'), meta: { feature: 'agenda' } },
       { path: 'updates', name: 'DelegateUpdates', component: () => import('../views/delegate/Updates.vue'), meta: { feature: 'updates' } },
       { path: 'meeting-files', name: 'DelegateMeetingFiles', component: () => import('../views/delegate/MeetingFiles.vue') },
       { path: 'endorsements', name: 'DelegateEndorsements', component: () => import('../views/delegate/Endorsements.vue') }

@@ -23,8 +23,10 @@ api.interceptors.response.use(
   error => {
     if (error.response?.status === 401) {
       const authStore = useAuthStore()
-      authStore.logout()
-      router.push('/login')
+      if (authStore.token && error.config?.headers?.Authorization === 'Bearer ' + authStore.token) {
+        authStore.logout()
+        router.push('/login')
+      }
     }
     return Promise.reject(error)
   }

@@ -80,6 +80,9 @@
 </template>
 
 <script setup>
+import {
+  ElCard, ElEmpty, ElIcon, ElTag
+} from 'element-plus'
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import api from '../../api'
 import { Avatar, Edit, Document, Bell, ArrowRight } from '@element-plus/icons-vue'
@@ -91,13 +94,14 @@ const authStore = useAuthStore()
 
 const userInfo = ref(null)
 const stats = ref({ directives: 0, documents: 0, updates: 0 })
-const timeline = ref(null)
+import { useTimelineClock } from '../../composables/useTimelineClock'
+const { timeline, sync } = useTimelineClock()
 let refreshTimer = null
 
 function formatDate(dateStr) {
   if (!dateStr) return '-'
   const d = new Date(dateStr)
-  return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`
+  return `${d.getUTCFullYear()}年${d.getUTCMonth() + 1}月${d.getUTCDate()}日`
 }
 
 const elapsedDays = computed(() => {
@@ -114,22 +118,26 @@ const elapsedHours = computed(() => {
 })
 
 async function refreshTimeline() {
+  if (!hasFeature('timeline')) return
   try {
     const tRes = await api.get('/api/delegate/timeline')
-    timeline.value = tRes.data
+    sync(tRes.data)
   } catch (e) {}
 }
 
+let disposed = false
 onMounted(async () => {
   try {
     const meRes = await api.get('/api/delegate/me')
+    if (disposed) return
     userInfo.value = meRes.data
     // 功能列表决定哪些统计可取：未启用的接口会返回 403，故跳过
     setCommitteeFeatures(meRes.data.committee_features, authStore.user?.id)
   } catch (e) {}
   await refreshStats()
+  if (disposed) return
   refreshTimeline()
-  refreshTimer = setInterval(refreshTimeline, 1000)
+  refreshTimer = setInterval(refreshTimeline, 30000)
   const ws = useWebSocket()
   ws.on('timeline_changed', refreshTimeline)
   ws.on('documents_changed', refreshStats)
@@ -152,6 +160,7 @@ async function refreshStats() {
 }
 
 onUnmounted(() => {
+  disposed = true
   if (refreshTimer) clearInterval(refreshTimer)
   const ws = useWebSocket()
   ws.off('timeline_changed', refreshTimeline)

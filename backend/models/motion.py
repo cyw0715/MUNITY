@@ -1,7 +1,7 @@
-from sqlalchemy import Column, Integer, String, Text, DateTime, ForeignKey
+from sqlalchemy import Column, Integer, String, Text, ForeignKey
 from sqlalchemy.orm import relationship
 from datetime import datetime, timezone
-from database import Base
+from database import Base, UTCDateTime as DateTime
 
 
 class Motion(Base):
@@ -18,6 +18,8 @@ class Motion(Base):
     proposer_delegate_id = Column(Integer, ForeignKey("users.id"), nullable=True)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
     # 计时器服务端状态（持久化基准）
+    current_speaker_id = Column(Integer, nullable=True)
+    timer_version = Column(Integer, default=0, nullable=False)
     timer_running = Column(Integer, default=0)        # 0/1
     timer_unit_remaining = Column(Integer, default=0)
     timer_total_remaining = Column(Integer, default=0)
@@ -25,7 +27,7 @@ class Motion(Base):
     timer_updated_at = Column(DateTime, nullable=True)
 
     committee = relationship("Committee")
-    speakers = relationship("SpeakerEntry", back_populates="motion")
+    speakers = relationship("SpeakerEntry", back_populates="motion", cascade="all, delete-orphan")
 
 
 class SpeakerEntry(Base):
@@ -53,6 +55,7 @@ class MainSpeaker(Base):
     但不参与计时与发言记录——没有动议就没有单位时长。
     """
     __tablename__ = "main_speakers"
+    content = Column(Text, nullable=True)
 
     id = Column(Integer, primary_key=True, index=True)
     committee_id = Column(Integer, ForeignKey("committees.id"), nullable=False)

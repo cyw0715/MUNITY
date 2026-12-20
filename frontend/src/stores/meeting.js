@@ -9,11 +9,7 @@ import { useWebSocket } from '../composables/useWebSocket'
  * 生命周期 = SPA 生命周期，不受路由切换影响
  * 
  * 计时器架构：服务端持久化作为基准时钟
- * - 控制端（点击开始的那个）每 200ms 推送状态到服务端
- * - 服务端持久化到 DB 并 WS 广播给所有学团端
- * - 所有端（含控制端自己）收到 WS timer_sync 后更新显示
- * - 远程端收到 running=true 时启动本地显示倒数（不推送）
- * - 页面切换后 loadFullState() 从服务端 GET timer-state 恢复
+ * - 状态变化时提交版本，服务端按基准时间推算并广播。各终端本地刷新显示。
  */
 export const useMeetingStore = defineStore('meeting', () => {
   // ============ 状态 ============
@@ -38,10 +34,15 @@ export const useMeetingStore = defineStore('meeting', () => {
   const elapsedSeconds = ref(0)
 
   // 本地时钟
-  let controllerTick = null     // 控制端每秒倒数
-  let controllerPush = null     // 控制端每 200ms 推送
-  let isControlling = false     // 本端是否在控制计时器
-  let displayTick = null        // 远程端本地显示倒数（不推送）
+  let interval = null
+  let isControlling = false
+  let version
+  let epoch = 0
+  let lastTick = 0
+  let timerQueue = Promise.resolve()
+  let sequence = 0
+  let session = 0
+  const drafts = new Map()
 
   // 发言记录
   const speechContent = ref('')
@@ -67,136 +68,100 @@ export const useMeetingStore = defineStore('meeting', () => {
     return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
   }
 
-  /** 本地一秒一跳（共用的倒数逻辑） */
   function tickDown() {
-    elapsedSeconds.value++
-    if (totalRemaining.value > 0) {
-      totalRemaining.value--
-    }
-    if (unitRemaining.value > 0) {
-      unitRemaining.value--
-      if (unitRemaining.value === 0 && currentSpeaker.value) {
-        stopAllTicks()
-        ElMessage.warning('单位发言时间到！')
-        return
-      }
-    }
-    if (totalRemaining.value === 0 && activeMotion.value?.total_duration) {
+    const delta = Math.floor((Date.now() - lastTick) / 1000)
+    if (delta <= 0) return
+    lastTick += delta * 1000
+    const unit = isMainSpeakerMode.value || (currentSpeaker.value && activeMotion.value?.unit_duration)
+    const total = !!activeMotion.value?.total_duration
+    const step = Math.min(delta, unit ? unitRemaining.value : Infinity, total ? totalRemaining.value : Infinity)
+    elapsedSeconds.value += step
+    totalRemaining.value = Math.max(0, totalRemaining.value - step)
+    unitRemaining.value = Math.max(0, unitRemaining.value - step)
+    if ((unit && !unitRemaining.value) || (total && !totalRemaining.value)) {
+      const push = isControlling
       stopAllTicks()
-      ElMessage.warning('总时长已耗尽！')
+      if (push) pushTimerState()
+      ElMessage.warning(total && !totalRemaining.value ? '总时长已耗尽！' : '单位发言时间到！')
     }
   }
 
   function stopAllTicks() {
+    clearInterval(interval)
+    interval = null
     timerRunning.value = false
-    if (controllerTick) { clearInterval(controllerTick); controllerTick = null }
-    if (controllerPush) { clearInterval(controllerPush); controllerPush = null }
-    if (displayTick) { clearInterval(displayTick); displayTick = null }
     isControlling = false
   }
 
-  /** 从服务端同步计时器状态（用于 loadFullState 后恢复） */
-  async function loadTimerState() {
-    if (!activeMotion.value) return
-    try {
-      const { data } = await api.get(`/api/staff/motions/${activeMotion.value.id}/timer-state`)
-      timerRunning.value = data.running
-      unitRemaining.value = data.unit_remaining
-      totalRemaining.value = data.total_remaining
-      elapsedSeconds.value = data.elapsed
-      // 如果服务端返回全零但 motion 有配置，用配置值初始化（新建动议/旧数据）
-      if (!data.running && data.unit_remaining === 0 && data.total_remaining === 0 && activeMotion.value.unit_duration) {
-        unitRemaining.value = activeMotion.value.unit_duration
-        totalRemaining.value = activeMotion.value.total_duration
-        elapsedSeconds.value = 0
-      }
-      // 恢复后若服务端正在运行，启动远程显示倒数
-      if (data.running && !isControlling) {
-        startDisplayTick()
-      }
-    } catch (e) {
-      // 网络错误时从 motion 配置初始化
-      unitRemaining.value = activeMotion.value.unit_duration || 0
-      totalRemaining.value = activeMotion.value.total_duration || 0
-      elapsedSeconds.value = 0
-      timerRunning.value = false
-    }
-  }
-
-  /** 向服务端推送计时器状态并广播到所有端 */
-  async function pushTimerState() {
-    if (!activeMotion.value) return
-    try {
-      await api.put(`/api/staff/motions/${activeMotion.value.id}/timer-sync`, {
-        running: timerRunning.value,
-        unit_remaining: unitRemaining.value,
-        total_remaining: totalRemaining.value,
-        elapsed: elapsedSeconds.value,
-        sync_at: Date.now()
-      })
-    } catch (e) {}
-  }
-
-  // ============ 控制端 ============
-
-  /** 控制端：开始计时 */
-  function startLocalTick() {
+  function startTicks(controller) {
     stopAllTicks()
-    isControlling = true
     timerRunning.value = true
-    pushTimerState()  // 立即推送：其它端收到后启动 displayTick
-
-    controllerTick = setInterval(tickDown, 1000)
-
-    // 每 200ms 推送到服务端（服务端状态误差 ≤200ms）
-    controllerPush = setInterval(() => {
-      pushTimerState()
-    }, 200)
+    isControlling = controller
+    lastTick = Date.now()
+    interval = setInterval(tickDown, 1000)
   }
 
-  /** 控制端：暂停 */
-  function stopLocalTick() {
+  function applyTimerSync(timer, refresh = false) {
+    if (timer.version < version || (!refresh && timer.version === version && version !== undefined)) return
+    version = timer.version
     stopAllTicks()
-    pushTimerState()  // 推送停止状态：其它端收到后停止 displayTick
-  }
-
-  // ============ 远程端 ============
-
-  /** 远程端：启动本地显示倒数（只倒数不推送） */
-  function startDisplayTick() {
-    if (displayTick) return
-    timerRunning.value = true
-    displayTick = setInterval(() => {
-      tickDown()
-    }, 1000)
-  }
-
-  function stopDisplayTick() {
-    timerRunning.value = false
-    if (displayTick) {
-      clearInterval(displayTick)
-      displayTick = null
-    }
-  }
-
-  /** WS 收到远程 timer_sync 时调用 */
-  function applyTimerSync(timer) {
-    // 不论是不是控制端，都用服务端数值校准（控制端自身也校准，消除累积误差）
     unitRemaining.value = timer.unit_remaining
     totalRemaining.value = timer.total_remaining
     elapsedSeconds.value = timer.elapsed || 0
+    if (timer.running) startTicks(false)
+  }
 
-    if (isControlling) {
-      // 控制端：只接受服务端的数值校准，运行状态由自己控制
-      return
+  async function loadTimerState() {
+    const id = activeMotion.value?.id
+    const token = epoch
+    if (!id) return
+    try {
+      const { data } = await api.get('/api/staff/motions/' + id + '/timer-state')
+      if (epoch === token && activeMotion.value?.id === id) applyTimerSync(data, true)
+    } catch {
+      if (epoch === token) ElMessage.error('计时状态加载失败，请刷新')
     }
+  }
 
-    // 远程端：接受运行状态
-    if (timer.running) {
-      startDisplayTick()
-    } else {
-      stopDisplayTick()
+  function pushTimerState() {
+    const id = activeMotion.value?.id
+    if (!id) return
+    const token = epoch
+    const state = {
+      running: timerRunning.value, unit_remaining: unitRemaining.value,
+      total_remaining: totalRemaining.value, elapsed: elapsedSeconds.value
     }
+    const expected = version
+    if (version !== undefined) version++
+    timerQueue = timerQueue.then(async () => {
+      if (token !== epoch || id !== activeMotion.value?.id) return
+      try {
+        const response = await api.put('/api/staff/motions/' + id + '/timer-sync', { ...state, version: expected })
+        if (token === epoch && version === undefined) version = response?.data?.version
+      } catch {
+        if (token !== epoch) return
+        epoch++
+        version = undefined
+        stopAllTicks()
+        ElMessage.warning('计时状态已变化，正在重新同步')
+        await loadTimerState()
+      }
+    })
+    return timerQueue
+  }
+
+  function startLocalTick() {
+    if (!activeMotion.value && !currentSpeaker.value) return
+    if (activeMotion.value?.total_duration && !totalRemaining.value) return
+    if ((isMainSpeakerMode.value || (currentSpeaker.value && activeMotion.value?.unit_duration)) && !unitRemaining.value) return
+    startTicks(true)
+    return pushTimerState()
+  }
+
+  function stopLocalTick() {
+    if (timerRunning.value) tickDown()
+    stopAllTicks()
+    return pushTimerState()
   }
 
   // ============ WebSocket 监听 ============
@@ -222,23 +187,37 @@ export const useMeetingStore = defineStore('meeting', () => {
 
   // ============ 数据加载 ============
 
-  // 同一时刻只允许一次全量拉取：motion_changed / speakers_updated 会被
-  // App.vue 的全局监听与本 store 的 '*' 监听同时收到，不去重会翻倍打请求。
   let fullStateInFlight = null
-
+  let refreshPending = false
   async function loadFullState() {
-    if (fullStateInFlight) return fullStateInFlight
+    if (fullStateInFlight) {
+      refreshPending = true
+      return fullStateInFlight
+    }
+    const account = session
     fullStateInFlight = (async () => {
       try {
         const [agendaRes, motionRes, delRes] = await Promise.all([
-          api.get('/api/staff/agenda'),
+          api.get('/api/staff/agenda').catch(e => {
+            if (e.response?.status === 403) return { data: [] }
+            throw e
+          }),
           api.get('/api/staff/motions'),
           api.get('/api/staff/delegations'),
         ])
+        if (account !== session) return
         agendaItems.value = agendaRes.data
         currentAgenda.value = agendaRes.data.find(a => a.is_active) || null
 
         const active = motionRes.data.find(m => m.status === 'active')
+        delegations.value = delRes.data
+        if (active?.id !== activeMotion.value?.id) {
+          epoch++
+          version = undefined
+          stopAllTicks()
+          showSpeaker(null)
+          speakersList.value = []
+        }
         if (active) {
           activeMotion.value = active
           // 不从 motion 配置重置计时器 — 从服务端恢复
@@ -246,47 +225,77 @@ export const useMeetingStore = defineStore('meeting', () => {
           await loadSpeakers()
         } else {
           activeMotion.value = null
-          currentSpeaker.value = null
           // 没有活跃动议时显示主发言名单（未启用该功能时这里会置空）
           await loadMainSpeakers()
         }
-        delegations.value = delRes.data
-      } catch (e) {} 
+      } catch (e) {
+        if (account === session) ElMessage.error('加载会议状态失败')
+      }
     })()
     try {
       await fullStateInFlight
     } finally {
-      fullStateInFlight = null
+      if (account === session) {
+        fullStateInFlight = null
+        if (refreshPending) {
+          refreshPending = false
+          await loadFullState()
+        }
+      }
     }
   }
 
-  async function loadSpeakers() {
-    if (!activeMotion.value) return
-    try {
-      const { data } = await api.get(`/api/staff/motions/${activeMotion.value.id}/speakers`)
-      speakersList.value = data
-      currentSpeaker.value = data.find(s => s.has_spoken === 0) || null
-    } catch (e) {}
+  function speakerKey(speaker) {
+    return (activeMotion.value?.id ?? 'main') + '/' + speaker.id
   }
 
-  /** 加载主发言名单；接口 403 表示本会场未启用该功能 */
+  function showSpeaker(next) {
+    const old = currentSpeaker.value
+    if (old && speechContent.value !== (old.content || '')) drafts.set(speakerKey(old), speechContent.value)
+    currentSpeaker.value = next
+    speechContent.value = next ? drafts.get(speakerKey(next)) ?? next.content ?? '' : ''
+  }
+
+  async function loadSpeakers() {
+    const id = activeMotion.value?.id
+    if (!id) return
+    const request = ++sequence
+    try {
+      const { data } = await api.get('/api/staff/motions/' + id + '/speakers')
+      if (request !== sequence || id !== activeMotion.value?.id) return
+      speakersList.value = data.sort((a, b) => a.order - b.order)
+      const selected = data.find(s => s.is_current) ??
+        data.find(s => s.is_current === undefined && s.id === currentSpeaker.value?.id && !s.has_spoken)
+      showSpeaker(selected || null)
+    } catch { ElMessage.warning('发言名单同步失败') }
+  }
+
   async function loadMainSpeakers() {
+    const request = ++sequence
     try {
       const { data } = await api.get('/api/staff/main-speakers')
+      if (request !== sequence || activeMotion.value) return
       mainSpeakersEnabled.value = true
       speakersList.value = data
-      currentSpeaker.value = null
+      const next = data.find(s => s.id === currentSpeaker.value?.id)
+      if (!next) stopAllTicks()
+      showSpeaker(next || null)
       await loadMainUnitDuration()
     } catch (e) {
+      if (request !== sequence || activeMotion.value) return
+      if (e.response?.status !== 403) return ElMessage.warning('主发言名单同步失败')
       mainSpeakersEnabled.value = false
       speakersList.value = []
-      currentSpeaker.value = null
+      stopAllTicks()
+      showSpeaker(null)
     }
   }
 
   async function loadMainUnitDuration() {
+    const account = session
     try {
       const { data } = await api.get('/api/staff/main-speakers/unit-duration')
+      if (account !== session) return
       mainUnitDuration.value = data.unit_duration || 60
       // 待机状态下表盘要反映设定时长，否则停在残留的 00:00
       if (isMainSpeakerMode.value && !timerRunning.value && !currentSpeaker.value) {
@@ -321,7 +330,9 @@ export const useMeetingStore = defineStore('meeting', () => {
   async function loadDelegates() {
     if (!allDelegates.value.length) {
       try {
+        const account = session
         const { data } = await api.get('/api/staff/delegates')
+        if (account !== session) return
         allDelegates.value = data
       } catch (e) {}
     }
@@ -343,12 +354,15 @@ export const useMeetingStore = defineStore('meeting', () => {
 
   async function endMotion() {
     if (!activeMotion.value) return
+    if (currentSpeaker.value && !(await saveSpeechContent())) return false
     try {
       await api.put(`/api/staff/motions/${activeMotion.value.id}/status?status=ended`)
       ElMessage.success('动议已结束')
       stopAllTicks()
+      showSpeaker(null)
       activeMotion.value = null
-      currentSpeaker.value = null
+      epoch++
+      version = undefined
       unitRemaining.value = 0
       totalRemaining.value = 0
       elapsedSeconds.value = 0
@@ -364,76 +378,79 @@ export const useMeetingStore = defineStore('meeting', () => {
 
   // ============ 发言操作 ============
 
+  let changing = false
+
   async function selectSpeaker(speaker) {
-    // 主发言名单：没有动议上下文，计时纯本地，也不写服务端。
-    // 切人时把单位计时刷满一个完整时长。
-    if (isMainSpeakerMode.value) {
+    if (changing || (!activeMotion.value && !isMainSpeakerMode.value)) return
+    const token = epoch
+    changing = true
+    try {
+      if (currentSpeaker.value && speechContent.value !== (currentSpeaker.value.content || '') && !(await saveSpeechContent())) return
+      if (token !== epoch) return
+      const id = activeMotion.value?.id
+      const response = id ? await api.put('/api/staff/motions/' + id + '/speakers/' + speaker.id + '/start') : null
+      if (token !== epoch) return
+      sequence++
       stopAllTicks()
-      currentSpeaker.value = speaker
-      speechContent.value = ''
-      unitRemaining.value = mainUnitDuration.value
+      showSpeaker(speaker)
+      unitRemaining.value = id ? activeMotion.value.unit_duration : mainUnitDuration.value
       elapsedSeconds.value = 0
-      totalRemaining.value = 0
-      return
-    }
-
-    if (currentSpeaker.value && speechContent.value) {
-      await saveSpeechContent()
-    }
-    currentSpeaker.value = speaker
-    speechContent.value = speaker.content || ''
-
-    // 切到新发言者时刷新单位计时：
-    // 否则上一位的剩余时间（甚至已归零的 00:00）会被带到下一位，
-    // 表现为「换了人但单位计时器没重置」。
-    if (activeMotion.value?.unit_duration) {
-      unitRemaining.value = activeMotion.value.unit_duration
-      elapsedSeconds.value = 0
-      await pushTimerState()
-    }
-    try {
-      const { data } = await api.get(`/api/staff/motions/${activeMotion.value.id}/speakers/${speaker.id}`)
-      speechContent.value = data.content || ''
-    } catch (e) {}
-    try {
-      await api.put(`/api/staff/motions/${activeMotion.value.id}/speakers/${speaker.id}/start`)
-    } catch (e) {}
+      if (!id) totalRemaining.value = 0
+      else {
+        if (response?.data?.timer) applyTimerSync(response.data.timer, true)
+        await loadSpeakers()
+      }
+    } catch { ElMessage.error('切换发言人失败') }
+    finally { changing = false }
   }
 
-  async function saveSpeechContent() {
-    if (!currentSpeaker.value || !activeMotion.value) return
-    try {
-      await api.put(`/api/staff/motions/${activeMotion.value.id}/speakers/${currentSpeaker.value.id}/content`, {
-        content: speechContent.value
-      })
-    } catch (e) {}
+  let saves = Promise.resolve()
+  function saveSpeechContent() {
+    const speaker = currentSpeaker.value
+    if (!speaker) return false
+    const account = session
+    const key = speakerKey(speaker)
+    const content = speechContent.value
+    const path = activeMotion.value ? 'motions/' + activeMotion.value.id + '/speakers/' : 'main-speakers/'
+    drafts.set(key, content)
+    saves = saves.then(async () => {
+      if (session !== account) return false
+      try {
+        await api.put('/api/staff/' + path + speaker.id + '/content', { content })
+        if (session !== account) return false
+        speaker.content = content
+        if (drafts.get(key) === content) drafts.delete(key)
+        return true
+      } catch {
+        ElMessage.error('笔记保存失败，已保留草稿')
+        return false
+      }
+    })
+    return saves
   }
 
   async function endSpeaker() {
-    stopAllTicks()
-    // 主发言名单：本地结束即可，没有动议发言记录要落库
-    if (isMainSpeakerMode.value) {
-      currentSpeaker.value = null
-      speechContent.value = ''
-      unitRemaining.value = mainUnitDuration.value
-      elapsedSeconds.value = 0
-      return
-    }
-    if (currentSpeaker.value) {
-      try {
-        await api.put(`/api/staff/motions/${activeMotion.value.id}/speakers/${currentSpeaker.value.id}/end?duration=${elapsedSeconds.value}`)
-        elapsedSeconds.value = 0
-        currentSpeaker.value = null
-        // 重置单位计时，并同步到服务端（否则其它端与刷新后仍是旧的 00:00）
-        if (activeMotion.value?.unit_duration) {
-          unitRemaining.value = activeMotion.value.unit_duration
-        }
-        await pushTimerState()
+    if (!currentSpeaker.value || changing) return
+    const key = speakerKey(currentSpeaker.value)
+    const token = epoch
+    changing = true
+    try {
+      stopAllTicks()
+      if (activeMotion.value) await pushTimerState()
+      if (token !== epoch || !currentSpeaker.value || key !== speakerKey(currentSpeaker.value)) return
+      if (!(await saveSpeechContent())) return
+      if (token !== epoch || !currentSpeaker.value || key !== speakerKey(currentSpeaker.value)) return
+      if (activeMotion.value) {
+        await api.put('/api/staff/motions/' + activeMotion.value.id + '/speakers/' + currentSpeaker.value.id + '/end?duration=' + elapsedSeconds.value)
+        if (token !== epoch) return
         await loadSpeakers()
-      } catch (e) {
-        ElMessage.error('操作失败')
-      }
-    }
+        if (currentSpeaker.value) return
+      } else showSpeaker(null)
+      elapsedSeconds.value = 0
+      unitRemaining.value = activeMotion.value?.unit_duration ?? mainUnitDuration.value
+      if (activeMotion.value) await loadTimerState()
+    } catch { ElMessage.error('结束发言失败') }
+    finally { changing = false }
   }
 
   async function addSpeaker(delegationId, delegateId) {
@@ -495,6 +512,7 @@ export const useMeetingStore = defineStore('meeting', () => {
   // ============ WebSocket 同步 ============
 
   function applyMeetingUpdate(data) {
+    if (activeMotion.value?.committee_id && data.committee_id && data.committee_id !== activeMotion.value.committee_id) return
     switch (data.type) {
       case 'timer_sync':
         if (data.motion_id === activeMotion.value?.id) {
@@ -505,16 +523,21 @@ export const useMeetingStore = defineStore('meeting', () => {
         loadFullState()
         break
       case 'speaker_changed':
-        currentSpeaker.value = data.speaker || null
+        loadSpeakers()
         break
       case 'speakers_updated':
+        if (data.motion_id && data.motion_id !== activeMotion.value?.id) break
+        if (data.timer) applyTimerSync(data.timer)
+        else if (data.action === 'ended' || data.action === 'removed') loadTimerState()
         loadSpeakers()
         break
       case 'main_speakers_updated':
         if (isMainSpeakerMode.value) loadMainSpeakers()
         break
       case 'agenda_changed':
-        currentAgenda.value = data.agenda || null
+        currentAgenda.value = data.agenda || agendaItems.value.find(a => a.id === data.item_id) || null
+        if (!currentAgenda.value || data.action !== 'activated') loadFullState()
+        else agendaItems.value.forEach(a => { a.is_active = a.id === currentAgenda.value.id })
         break
     }
   }
@@ -524,6 +547,19 @@ export const useMeetingStore = defineStore('meeting', () => {
   function cleanup() {
     stopAllTicks()
     unregisterWebSocketListener()
+    epoch++
+    sequence++
+    session++
+    refreshPending = false
+    fullStateInFlight = null
+    version = undefined
+    currentAgenda.value = activeMotion.value = currentSpeaker.value = null
+    for (const list of [agendaItems, speakersList, delegations, allDelegates]) list.value = []
+    mainSpeakersEnabled.value = false
+    mainUnitDuration.value = 60
+    elapsedSeconds.value = totalRemaining.value = unitRemaining.value = 0
+    speechContent.value = ''
+    drafts.clear()
   }
 
   return {

@@ -203,8 +203,14 @@
 </template>
 
 <script setup>
+import {
+  ElButton, ElCard, ElCheckbox, ElCheckboxGroup, ElDialog,
+  ElDivider, ElEmpty, ElForm, ElFormItem, ElInput,
+  ElMessage, ElOption, ElRadio, ElRadioButton, ElRadioGroup,
+  ElSelect, ElTabPane, ElTable, ElTableColumn, ElTabs,
+  ElTag, ElUpload
+} from 'element-plus'
 import { ref, computed, onMounted, onUnmounted } from 'vue'
-import { ElMessage } from 'element-plus'
 import api from '../../api'
 import { useWebSocket } from '../../composables/useWebSocket'
 import { displayFileName } from '../../utils/file'

@@ -1,8 +1,9 @@
 """文件解析工具 - 提取 docx 文件文本内容"""
 import os
+from config import DATA_DIR
 
 # 上传目录 - 与 staff.py 保持一致
-UPLOAD_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "uploads")
+UPLOAD_DIR = str(DATA_DIR / "uploads")
 
 
 def extract_text_from_docx(file_path: str) -> str:

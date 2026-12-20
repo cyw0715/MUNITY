@@ -1,7 +1,7 @@
-from sqlalchemy import Column, Integer, String, Boolean, DateTime, ForeignKey, Table
+from sqlalchemy import Column, Integer, String, Boolean, ForeignKey, Table, UniqueConstraint
 from sqlalchemy.orm import relationship
 from datetime import datetime, timezone
-from database import Base
+from database import Base, UTCDateTime as DateTime
 
 # 学团-委员会 关联表
 staff_committee_association = Table(
@@ -10,6 +10,7 @@ staff_committee_association = Table(
     Column('staff_id', Integer, ForeignKey('users.id'), nullable=False),
     Column('committee_id', Integer, ForeignKey('committees.id'), nullable=False),
     Column('created_at', DateTime, default=lambda: datetime.now(timezone.utc)),
+    UniqueConstraint("staff_id", "committee_id", name="uq_staff_committee"),
     extend_existing=True
 )
 

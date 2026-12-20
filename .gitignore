@@ -25,7 +25,7 @@ env/
 *.db
 *.sqlite3
 
-# Auto saves (contains sensitive data like password hashes)
+# Auto saves (contains private conference data)
 backend/auto_saves/
 
 # Uploads
@@ -61,3 +61,14 @@ npm-debug.log*
 .hermes/
 *.pem
 *.key
+
+backend/backups/
+backend/retired/
+backend/monitor_data.json
+*.db-wal
+*.db-shm
+*.db-journal
+tests/*checks.json
+tests/routes.csv
+.ruff_cache/
+backend/staging/

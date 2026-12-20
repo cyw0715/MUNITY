@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import os
-import re
+from config import DATA_DIR
 import uuid
 
 from fastapi import HTTPException, UploadFile
@@ -15,7 +15,7 @@ from fastapi import HTTPException, UploadFile
 from config import ALLOWED_LOGO_EXTENSIONS, MAX_LOGO_BYTES
 from utils.security import safe_join
 
-LOGO_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "uploads", "logos")
+LOGO_DIR = str(DATA_DIR / "uploads/logos")
 
 # 各格式文件头
 _MAGIC = (

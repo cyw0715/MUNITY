@@ -226,7 +226,7 @@
           </el-select>
         </el-form-item>
         <el-form-item v-if="createForm.rule === 'custom'" label="通过阈值">
-          <el-slider v-model="customThreshold" :min="0" :max="100" :format-tooltip="val => `${val}%`" />
+          <el-slider v-model="customThreshold" :min="1" :max="100" :format-tooltip="val => `${val}%`" />
           <span style="margin-left: 8px">赞成比例 ≥ {{ customThreshold }}% 时通过</span>
         </el-form-item>
         <el-form-item label="一票否决权">
@@ -253,8 +253,13 @@
 </template>
 
 <script setup>
+import {
+  ElAlert, ElButton, ElCard, ElDialog, ElDivider,
+  ElEmpty, ElForm, ElFormItem, ElInput, ElMessage,
+  ElMessageBox, ElOption, ElRadioButton, ElRadioGroup, ElSelect,
+  ElSlider, ElSwitch, ElTable, ElTableColumn, ElTag
+} from 'element-plus'
 import { ref, computed, onMounted } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
 import api from '../../api'
 
 const votes = ref([])
@@ -407,7 +412,11 @@ async function handleVote(delegationId, choice) {
 
 async function handleEndVote() {
   if (!activeVote.value) return
-  await ElMessageBox.confirm('确定结束投票？结束后无法再修改。', '提示', { type: 'warning' })
+  const vote = activeVote.value
+  const rule = vote.rule === 'simple_majority' ? '赞成票须多于反对票' :
+    '以全部 ' + vote.can_vote + ' 个有投票权的代表团为分母，赞成比例须达到 ' +
+      (vote.rule === 'custom' ? (vote.custom_rule.threshold * 100).toFixed(0) + '%' : '2/3')
+  await ElMessageBox.confirm('还有 ' + (vote.can_vote - vote.voted) + ' 团未投票。' + rule + '。确定结束投票？结束后无法修改。', '提示', { type: 'warning' })
   try {
     const { data } = await api.put(`/api/staff/votes/${activeVote.value.id}/end`)
     ElMessage.success(`投票已结束 - ${data.passed ? '通过' : '未通过'}`)

@@ -8,9 +8,11 @@ from models.user import User
 from models.delegation import Delegation
 from models.committee import Committee
 from models.async_message import AsyncMessage, get_receiver_ids, get_receiver_delegation_ids, is_message_visible_to
-from services import require_role, require_feature, get_current_user
+from services import require_role, require_feature
 from services.websocket_manager import ws_manager
 import json
+import uuid
+from sqlalchemy import text
 import logging
 
 logger = logging.getLogger(__name__)
@@ -21,6 +23,7 @@ router = APIRouter(prefix="/api", tags=["非对称消息"])
 # ==================== Schema ====================
 
 class AsyncMessageCreate(BaseModel):
+    committee_ids: List[int] = []
     receiver_ids: List[int] = []            # 多代表
     receiver_delegation_ids: List[int] = []  # 多代表团
     receiver_id: Optional[int] = None        # 兼容旧版
@@ -31,6 +34,7 @@ class AsyncMessageCreate(BaseModel):
 
 
 class AsyncMessageOut(BaseModel):
+    batch_id: Optional[str] = None
     id: int
     committee_id: int
     sender_id: int
@@ -89,28 +93,44 @@ def get_primary_committee(current_user: User) -> int:
     return committees[0]
 
 
-def msg_to_dict(msg: AsyncMessage, db: Session) -> dict:
-    """将消息对象转为带关联字段的字典"""
-    sender = db.query(User).filter(User.id == msg.sender_id).first()
-    
+def format_messages(messages, db, viewer_id=None):
+    ids = {m.sender_id for m in messages}
+    ids.update(uid for m in messages for uid in get_receiver_ids(m))
+    dids = {did for m in messages for did in get_receiver_delegation_ids(m)}
+    users = {u.id: u for u in db.query(User).filter(User.id.in_(ids))} if ids else {}
+    groups = {d.id: d for d in db.query(Delegation).filter(Delegation.id.in_(dids))} if dids else {}
+    return [msg_to_dict(m, users, groups, viewer_id) for m in messages]
+
+
+def msg_to_dict(msg, users, groups, viewer_id):
+    sender = users.get(msg.sender_id)
+    is_read, read_at = msg.is_read, msg.read_at
+    if viewer_id is not None:
+        try:
+            receipt = next((r for r in json.loads(msg.read_by or "[]")
+                            if r.get("user_id") == viewer_id), None)
+        except ValueError:
+            receipt = None
+        is_read = receipt is not None
+        read_at = receipt and receipt.get("read_at")
     recv_ids = get_receiver_ids(msg)
     recv_dlg_ids = get_receiver_delegation_ids(msg)
     
     receiver_names = []
     for rid in recv_ids:
-        u = db.query(User).filter(User.id == rid).first()
+        u = users.get(rid)
         receiver_names.append(u.seat or u.username if u else f"用户{rid}")
     
     delegation_names = []
     for did in recv_dlg_ids:
-        d = db.query(Delegation).filter(Delegation.id == did).first()
+        d = groups.get(did)
         delegation_names.append(d.name if d else f"代表团{did}")
     
     # 兼容旧字段
-    old_receiver = db.query(User).filter(User.id == msg.receiver_id).first() if msg.receiver_id else None
-    old_delegation = db.query(Delegation).filter(Delegation.id == msg.receiver_delegation_id).first() if msg.receiver_delegation_id else None
-    
+    old_receiver = users.get(msg.receiver_id)
+    old_delegation = groups.get(msg.receiver_delegation_id)
     return {
+        "batch_id": msg.batch_id,
         "id": msg.id,
         "committee_id": msg.committee_id,
         "sender_id": msg.sender_id,
@@ -126,8 +146,8 @@ def msg_to_dict(msg: AsyncMessage, db: Session) -> dict:
         "title": msg.title,
         "content": msg.content or "",
         "visibility": msg.visibility,
-        "is_read": msg.is_read,
-        "read_at": msg.read_at.isoformat() if msg.read_at else None,
+        "is_read": is_read,
+        "read_at": read_at.isoformat() if isinstance(read_at, datetime) else read_at,
         "created_at": msg.created_at.isoformat() if msg.created_at else None,
     }
 
@@ -138,10 +158,10 @@ def msg_to_dict(msg: AsyncMessage, db: Session) -> dict:
 async def websocket_endpoint(websocket: WebSocket, user_id: int):
     """WebSocket 连接端点（支持多委员会学团）
 
-    鉴权：连接时必须携带有效 JWT（Authorization: Bearer / access_token query / 首条 auth 消息），
+    鉴权：连接时必须携带有效 JWT（Authorization: Bearer / access_token query），
     且 token 中的 user_id 必须与路径一致，否则拒绝连接。
     """
-    from services import get_user_from_token, decode_token
+    from services import decode_token
     from database import SessionLocal
 
     # 来源校验：WebSocket 不受同源策略保护，恶意网页可在用户已登录时发起连接
@@ -189,20 +209,10 @@ async def websocket_endpoint(websocket: WebSocket, user_id: int):
         if not user:
             await websocket.close(code=4401)
             return
-        if user:
-            # 优先从 staff_committees 表获取
-            from sqlalchemy import text
-            from database import engine
-            with engine.connect() as conn:
-                result = conn.execute(
-                    text("SELECT committee_id FROM staff_committees WHERE staff_id = :sid"),
-                    {"sid": user.id}
-                )
-                cids = [row[0] for row in result]
-            if cids:
-                committee_ids = cids
-            else:
-                committee_ids = [user.committee_id] if user.committee_id else None
+        if user.role == "delegate":
+            committee_ids = [_delegate_committee_id(db, user)] if user.delegation_id else []
+        elif user.role == "staff":
+            committee_ids = [c.id for c in user.staff_committees_rel] or ([user.committee_id] if user.committee_id else [])
     except Exception:
         await websocket.close(code=4500)
         return
@@ -237,7 +247,7 @@ def staff_list_async_messages(
     if visibility:
         query = query.filter(AsyncMessage.visibility == visibility)
     messages = query.order_by(AsyncMessage.created_at.desc()).all()
-    return [msg_to_dict(m, db) for m in messages]
+    return format_messages(messages, db)
 
 
 @router.get("/staff/my-committees")
@@ -315,73 +325,63 @@ async def staff_create_async_message(
     if data.receiver_delegation_id and data.receiver_delegation_id not in recv_dlg_ids:
         recv_dlg_ids.append(data.receiver_delegation_id)
 
-    # 验证接收者
-    if recv_ids:
-        receivers = db.query(User).filter(
-            User.id.in_(recv_ids),
-            User.role == "delegate"
-        ).all()
-        found_ids = {u.id for u in receivers}
-        for rid in recv_ids:
-            if rid not in found_ids:
-                raise HTTPException(status_code=404, detail=f"接收代表不存在 (id={rid})")
+    targets = {}
+    if data.visibility == "public":
+        for cid in data.committee_ids or [get_primary_committee(current_user)]:
+            targets[cid] = []
+    elif data.visibility == "private":
+        rows = db.query(User.id, Delegation.committee_id).join(
+            Delegation, User.delegation_id == Delegation.id
+        ).filter(User.id.in_(recv_ids), User.role == "delegate").all()
+        if len(rows) != len(recv_ids):
+            raise HTTPException(400, "收件人无效")
+        for uid, cid in rows:
+            targets.setdefault(cid, []).append(uid)
+    elif data.visibility == "delegation":
+        rows = db.query(Delegation.id, Delegation.committee_id).filter(
+            Delegation.id.in_(recv_dlg_ids)).all()
+        if len(rows) != len(recv_dlg_ids):
+            raise HTTPException(400, "代表团无效")
+        for did, cid in rows:
+            targets.setdefault(cid, []).append(did)
+    if not targets:
+        raise HTTPException(400, "请选择接收对象")
+    enabled = {c.id for c in db.query(Committee).filter(Committee.id.in_(committee_ids))
+               if "updates" in (c.features or [])}
+    if not targets.keys() <= enabled:
+        raise HTTPException(403, "目标会场不可用，请检查分配及功能开关")
 
-    if recv_dlg_ids:
-        delegations = db.query(Delegation).filter(
-            Delegation.id.in_(recv_dlg_ids),
-            Delegation.committee_id.in_(committee_ids)
-        ).all()
-        found_ids = {d.id for d in delegations}
-        for did in recv_dlg_ids:
-            if did not in found_ids:
-                raise HTTPException(status_code=404, detail=f"代表团不存在 (id={did})")
-
-    # 为每个委员会创建一条消息
-    created_messages = []
-    for cid in committee_ids:
+    batch_id = uuid.uuid4().hex if len(targets) > 1 else None
+    created = []
+    for cid, ids in targets.items():
+        users = ids if data.visibility == "private" else []
+        groups = ids if data.visibility == "delegation" else []
         msg = AsyncMessage(
-            committee_id=cid,
-            sender_id=current_user.id,
-            receiver_id=recv_ids[0] if len(recv_ids) == 1 else (recv_ids[0] if recv_ids else None),
-            receiver_delegation_id=recv_dlg_ids[0] if len(recv_dlg_ids) == 1 else (recv_dlg_ids[0] if recv_dlg_ids else None),
-            receiver_ids=json.dumps(recv_ids),
-            receiver_delegation_ids=json.dumps(recv_dlg_ids),
-            title=data.title,
-            content=data.content,
-            visibility=data.visibility,
+            committee_id=cid, sender_id=current_user.id, batch_id=batch_id,
+            receiver_id=users[0] if users else None,
+            receiver_delegation_id=groups[0] if groups else None,
+            receiver_ids=json.dumps(users), receiver_delegation_ids=json.dumps(groups),
+            title=data.title, content=data.content, visibility=data.visibility,
         )
         db.add(msg)
-        created_messages.append(msg)
+        created.append(msg)
+    db.flush()
+    payloads = format_messages(created, db)
     db.commit()
-    push_msg = created_messages[0]
-    db.refresh(push_msg)
-
-    # WebSocket 推送。
-    # 必须用 await 直接在当前（服务主）事件循环上发送：WebSocket 对象绑定在主循环，
-    # 另起 asyncio.new_event_loop() 去 send 会抛错并被吞掉，导致通知静默失效。
-    try:
-        ws_payload = {
-            "type": "new_async_message",
-            "message": msg_to_dict(push_msg, db)
-        }
-        if recv_ids:
-            for uid in recv_ids:
-                await ws_manager.send_to_user(uid, ws_payload)
-        if recv_dlg_ids:
-            for did in recv_dlg_ids:
-                await ws_manager.send_to_delegation(did, ws_payload, db)
-        if data.visibility == "public" or (not recv_ids and not recv_dlg_ids):
-            for cid in committee_ids:
-                await ws_manager.broadcast_committee(cid, ws_payload)
-    except Exception as e:
-        logger.warning(f"WebSocket 推送失败（消息已保存）: {e}")
-
-    return msg_to_dict(push_msg, db)
+    for message in payloads:
+        payload = {"type": "new_async_message", "message": message}
+        for uid in message["receiver_ids"]:
+            await ws_manager.send_to_user(uid, payload)
+        for did in message["receiver_delegation_ids"]:
+            await ws_manager.send_to_delegation(did, payload, db)
+        if data.visibility == "public":
+            await ws_manager.broadcast_committee(message["committee_id"], payload)
+    return payloads[0]
 
 
 @router.delete("/staff/async-messages/{message_id}")
-def staff_delete_async_message(
-    message_id: int,
+async def staff_delete_async_message(
+    message_id: int, batch: bool = False,
     current_user: User = Depends(require_feature("updates", "staff")),
     db: Session = Depends(get_db)
 ):
@@ -393,8 +393,17 @@ def staff_delete_async_message(
     ).first()
     if not msg:
         raise HTTPException(status_code=404, detail="消息不存在")
-    db.delete(msg)
+    rows = [msg]
+    if batch and msg.batch_id:
+        rows = db.query(AsyncMessage).filter(AsyncMessage.batch_id == msg.batch_id).all()
+        if any(row.committee_id not in committee_ids for row in rows):
+            raise HTTPException(403, "无权撤回整个批次")
+    rooms = {row.committee_id for row in rows}
+    for row in rows:
+        db.delete(row)
     db.commit()
+    for cid in rooms:
+        await ws_manager.broadcast_committee(cid, {"type": "async_messages_changed"})
     return {"message": "撤回成功"}
 
 
@@ -436,7 +445,7 @@ def delegate_list_async_messages(
             result.append(m)
         elif m.visibility == "delegation" and user.delegation_id in get_receiver_delegation_ids(m):
             result.append(m)
-    return [msg_to_dict(m, db) for m in result]
+    return format_messages(result, db, user.id)
 
 
 @router.put("/delegate/async-messages/{message_id}/read")
@@ -446,6 +455,7 @@ def delegate_mark_read(
     db: Session = Depends(get_db)
 ):
     """代表标记消息为已读"""
+    db.execute(text("BEGIN IMMEDIATE"))
     committee_id = _delegate_committee_id(db, current_user)
     msg = db.query(AsyncMessage).filter(
         AsyncMessage.id == message_id,

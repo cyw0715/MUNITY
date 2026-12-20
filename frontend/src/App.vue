@@ -10,37 +10,26 @@
 </template>
 
 <script setup>
-import { onMounted, onUnmounted } from 'vue'
-import { initGlobalWebSocket, destroyGlobalWebSocket, useWebSocket } from './composables/useWebSocket'
+import { watch, onUnmounted } from 'vue'
+import { ElNotification } from 'element-plus'
+import { initGlobalWebSocket, destroyGlobalWebSocket } from './composables/useWebSocket'
+import { resetNotifications } from './composables/useNotification'
 import { useMeetingStore } from './stores/meeting'
+import { useAuthStore } from './stores/auth'
 
-let wsCleanup = null
-let wsListeners = []
-
-onMounted(() => {
-  const ws = initGlobalWebSocket()
-
-  // 全局会议状态同步监听
-  const meetingStore = useMeetingStore()
-
-  const handleMeetingUpdate = (data) => {
-    if (data.type === 'motion_changed' || data.type === 'speakers_updated') {
-      meetingStore.loadFullState()
-    }
-  }
-
-  ws.on('motion_changed', handleMeetingUpdate)
-  ws.on('speakers_updated', handleMeetingUpdate)
-  wsListeners = [
-    () => ws.off('motion_changed', handleMeetingUpdate),
-    () => ws.off('speakers_updated', handleMeetingUpdate)
-  ]
-})
-
-onUnmounted(() => {
+const auth = useAuthStore()
+const meeting = useMeetingStore()
+function cleanup() {
+  meeting.cleanup()
+  resetNotifications()
   destroyGlobalWebSocket()
-  wsListeners.forEach(fn => fn())
-})
+  ElNotification.closeAll()
+}
+watch(() => auth.token, token => {
+  cleanup()
+  if (token) initGlobalWebSocket()
+}, { immediate: true, flush: 'sync' })
+onUnmounted(cleanup)
 </script>
 
 <style>

@@ -64,8 +64,11 @@
 </template>
 
 <script setup>
+import {
+  ElButton, ElCard, ElDialog, ElForm, ElFormItem,
+  ElInput, ElMessage, ElMessageBox, ElTable, ElTableColumn
+} from 'element-plus'
 import { ref, onMounted } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
 import api from '../../api'
 
 const delegations = ref([])

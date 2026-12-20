@@ -1,72 +1,97 @@
-#!/bin/bash
-# MUNITY OS 一键部署脚本
-# 在云服务器上执行：bash deploy.sh
-
-set -e
-
-echo "=============================="
-echo "  MUNITY OS 一键部署脚本"
-echo "=============================="
-
-# 1. 创建部署用户
-echo "[1/7] 创建部署用户..."
-if ! id "deploy" &>/dev/null; then
-    sudo useradd -m -s /bin/bash deploy
-    echo "  用户 deploy 已创建"
-else
-    echo "  用户 deploy 已存在"
+#!/usr/bin/env bash
+# Run on a provisioned Linux host, from any directory.
+set -Eeuo pipefail
+umask 022
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+[[ $EUID == 0 ]] || fail 'Use sudo bash deploy/deploy.sh'
+repo=$(cd -- "$(dirname -- "$BASH_SOURCE")/.." && pwd -P)
+app=/opt/munity
+data=/var/lib/munity
+config=/etc/munity/munity.env
+for tool in node npm python3 nginx curl systemctl useradd tar flock; do
+    command -v "$tool" >/dev/null || fail "Missing $tool"
+done
+exec 9>/run/munity-deploy.lock
+flock -n 9 || fail 'Another deployment is running'
+node -e 'const [m,n]=process.versions.node.split(".").map(Number)
+if (!(m===20 && n>=19 || m===22 && n>=12 || m>22)) process.exit(1)' || fail 'Require Node 20.19.x+ within 20.x or >=22.12'
+python3 -c 'import sys, venv; sys.exit(sys.version_info < (3,11))' || fail 'Require Python 3.11+ with venv'
+[[ ! -e "$app/current" || -L "$app/current" ]] || fail 'current must be a release symlink'
+if [[ ! -e "$data/mun_os.db" ]]; then
+    for base in "$repo/backend" /home/deploy/mun-os/backend; do
+        if [[ -e "$base/mun_os.db" || -e "$base/auto_saves/meeting_state.json" ]]; then
+            fail "Legacy data found in $base. Follow deploy/README.md before switching releases."
+        fi
+    done
 fi
-
-# 2. 安装依赖
-echo "[2/7] 安装系统依赖..."
-sudo apt update -qq
-sudo apt install -y -qq python3 python3-pip python3-venv nginx curl
-
-# 3. 复制项目文件
-echo "[3/7] 复制项目文件..."
-sudo mkdir -p /home/deploy/mun-os
-sudo cp -r ../backend /home/deploy/mun-os/
-sudo cp -r ../frontend /home/deploy/mun-os/
-
-# 4. 安装 Python 依赖
-echo "[4/7] 安装 Python 依赖..."
-cd /home/deploy/mun-os/backend
-pip3 install -r requirements.txt --break-system-packages -q
-
-# 5. 构建前端（用当前用户，不用 sudo）
-echo "[5/7] 构建前端..."
-cd /home/deploy/mun-os/frontend
-npm install --silent
-npm run build
-
-# 6. 修改权限
-echo "[6/7] 设置权限..."
-chown -R deploy:deploy /home/deploy/mun-os
-
-# 7. 配置 Nginx 和服务
-echo "[7/7] 配置 Nginx 和服务..."
-cp /home/deploy/mun-os/deploy/nginx.conf /etc/nginx/sites-available/munity
-ln -sf /etc/nginx/sites-available/munity /etc/nginx/sites-enabled/munity
-rm -f /etc/nginx/sites-enabled/default
-nginx -t && systemctl reload nginx
-
-cp /home/deploy/mun-os/deploy/munity.service /etc/systemd/system/
+if ! id munity >/dev/null 2>&1; then
+    useradd --system --user-group --home-dir "$data" --no-create-home --shell /usr/sbin/nologin munity
+fi
+install -d -m 0755 "$app/releases"
+install -d -o munity -g munity -m 0700 "$data"
+install -d -m 0700 /etc/munity /var/backups/munity
+if [[ ! -e "$config" ]]; then
+    (umask 077
+     python3 - "$config" <<'PY'
+import secrets, sys
+with open(sys.argv[1], "x") as out:
+    print("ENV=production", "MUNITY_DATA_DIR=/var/lib/munity",
+          "SECRET_KEY=" + secrets.token_urlsafe(48),
+          "DEFAULT_ADMIN_PASSWORD=" + secrets.token_urlsafe(24), sep="\n", file=out)
+PY
+    )
+    echo "Initial credentials are in $config (root only)"
+fi
+chmod 0600 "$config"
+grep -qx 'ENV=production' "$config" && grep -qx "MUNITY_DATA_DIR=$data" "$config" &&
+    grep -Eq '^SECRET_KEY=.+$' "$config" && grep -Eq '^DEFAULT_ADMIN_PASSWORD=.+$' "$config" ||
+    fail 'Check ENV, MUNITY_DATA_DIR, SECRET_KEY and DEFAULT_ADMIN_PASSWORD in the environment file'
+if grep -Eq '^DATABASE_URL=' "$config"; then
+    fail 'This installer uses only /var/lib/munity/mun_os.db. Migrate custom paths first.'
+fi
+release=$(mktemp -d "$app/releases/$(date -u +%Y%m%dT%H%M%S)-XXXXXX")
+chmod 0755 "$release"
+mkdir "$release/backend" "$release/frontend"
+# Copy application sources only. Never copy local data, secrets or an existing virtualenv.
+(cd "$repo/backend" && tar cf - -- *.py requirements.txt models routers schemas services utils) |
+    tar xf - --exclude='__pycache__' -C "$release/backend"
+(cd "$repo/frontend" && tar cf - -- package.json package-lock.json index.html vite.config.js src
+    ) | tar xf - -C "$release/frontend"
+if [[ -d "$repo/frontend/public" ]]; then cp -R "$repo/frontend/public" "$release/frontend/"; fi
+python3 -m venv "$release/venv"
+"$release/venv/bin/python" -m pip install -r "$release/backend/requirements.txt"
+"$release/venv/bin/python" -m pip check
+(cd "$release/frontend" && npm ci --ignore-scripts --no-fund --no-audit && npm run build)
+test -s "$release/frontend/dist/index.html"
+unit=/etc/systemd/system/munity.service
+site=/etc/nginx/conf.d/munity.conf
+backup=/var/backups/munity/$(basename "$release")
+mkdir -m 0700 "$backup"
+for file in "$config" "$site" "$unit"; do
+    if [[ -f "$file" ]]; then cp -p "$file" "$backup/"; fi
+done
+readlink -f "$app/current" > "$backup/release" || true
+echo "Rollback files: $backup"
+install -m 0644 "$repo/deploy/nginx.conf" "$site"
+if ! nginx -t; then
+    if [[ -f "$backup/munity.conf" ]]; then cp -p "$backup/munity.conf" "$site"; else unlink "$site"; fi
+    fail 'Nginx validation failed, existing service unchanged'
+fi
+if systemctl is-active --quiet munity; then systemctl stop munity; fi
+tar -C "$data" -cf "$backup/state.tar" .
+install -m 0644 "$repo/deploy/munity.service" "$unit"
+ln -s "$release" "$release.next"
+mv -Tf "$release.next" "$app/current"
 systemctl daemon-reload
-systemctl enable munity
-systemctl start munity
-
-echo ""
-echo "=============================="
-echo "  部署完成！"
-echo "=============================="
-echo ""
-echo "访问地址：http://$(curl -s ifconfig.me 2>/dev/null || echo '你的服务器IP')"
-echo ""
-echo "常用命令："
-echo "  查看后端状态：systemctl status munity"
-echo "  重启后端：    systemctl restart munity"
-echo "  查看日志：    journalctl -u munity -f"
-echo "  重启 Nginx：  systemctl reload nginx"
-echo ""
-echo "默认管理员：请设置 DEFAULT_ADMIN_PASSWORD 环境变量（未设置时启动日志会打印一次性随机密码）"
-echo "请登录后立即修改密码！生产必须设置 SECRET_KEY 与 DEFAULT_ADMIN_PASSWORD"
+systemctl enable --now munity nginx
+systemctl reload nginx
+for attempt in {1..45}; do
+    if systemctl is-active --quiet munity &&
+        curl -fsS --max-time 3 http://127.0.0.1:8080/api/health | grep -q '"ok":true' &&
+        curl -fsS --max-time 3 http://127.0.0.1:8080/ | grep -q 'id="app"'; then
+        echo "Healthy: $release on 127.0.0.1:8080"
+        exit 0
+    fi
+    sleep 1
+done
+fail "Health check failed. Check journalctl -u munity and restore $backup per deploy/README.md."

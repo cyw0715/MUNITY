@@ -1,373 +1,209 @@
-"""
-会议状态自动保存与恢复模块
-- 定期保存会议状态到文件
-- 启动时自动恢复上次状态
-"""
+"""Versioned, atomic snapshots of application data. Never export credentials."""
+import hashlib
 import json
+import logging
 import os
+import secrets
 import threading
-import time
-from datetime import datetime
+from datetime import date, datetime, timezone
+from uuid import uuid4
 
-SAVE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "auto_saves")
-SAVE_INTERVAL = 30  # 每30秒保存一次
+from sqlalchemy import Date
+from config import DATA_DIR, DEFAULT_ADMIN_PASSWORD, DEFAULT_ADMIN_USERNAME
+from database import Base, SessionLocal, UTCDateTime
+from services import hash_password, validate_password_strength
 
-os.makedirs(SAVE_DIR, exist_ok=True)
+logger = logging.getLogger(__name__)
+SAVE_DIR = DATA_DIR / "auto_saves"
+SAVE_INTERVAL = 30
+CURRENT = SAVE_DIR / "meeting_state.json"
+PREVIOUS = SAVE_DIR / "meeting_state.previous.json"
+UPLOADS = DATA_DIR / "uploads"
+
+
+def atomic_write(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    temp = path.with_name(f".{path.name}.{uuid4().hex}")
+    try:
+        with temp.open("xb") as handle:
+            temp.chmod(0o600)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def canonical(data):
+    return json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                      default=lambda value: value.isoformat()).encode()
+
+
+def load_snapshot(path):
+    state = json.loads(path.read_bytes())
+    if not isinstance(state, dict) or state.get("format") != 2:
+        raise ValueError("旧版或未知快照不能自动覆盖数据库，请用旧版本导出或恢复数据库备份")
+    expected = state.pop("checksum")
+    if digest(canonical(state)) != expected or set(state["tables"]) != set(Base.metadata.tables):
+        raise ValueError("快照校验或数据库结构不匹配")
+    return state
+
+
+def recovery_candidate(path):
+    state = load_snapshot(path)
+    if set(referenced_files(state["tables"])) != set(state["files"]):
+        raise ValueError("快照附件清单不完整")
+    for sha in set(state["files"].values()):
+        if len(sha) != 64 or not all(c in "0123456789abcdef" for c in sha):
+            raise ValueError("附件摘要异常")
+        if digest((SAVE_DIR / "objects" / sha).read_bytes()) != sha:
+            raise ValueError("附件校验失败")
+    return state
+
+
+def referenced_files(tables):
+    for table, key, folder in (("committees", "logo_image", "logos/"),
+                               ("documents", "file_path", ""), ("updates", "file_path", "")):
+        for row in tables[table]:
+            name = row[key]
+            if not name:
+                continue
+            if name in (".", "..") or any(c in name for c in ("/", chr(92), ":", chr(0))):
+                raise ValueError("附件名称异常")
+            yield folder + name
+
+
+def file_path(relative):
+    path = (UPLOADS / relative).resolve()
+    if not path.is_relative_to(UPLOADS.resolve()):
+        raise ValueError("附件目录异常")
+    return path
 
 
 class AutoSaver:
     def __init__(self):
-        self._running = False
+        self._stop = threading.Event()
         self._thread = None
+        self._lock = threading.Lock()
+        self.last_save = None
+        self.error = None
+        self._cache = {}
+
+    @property
+    def enabled(self):
+        return bool(self._thread and self._thread.is_alive())
 
     def start(self):
-        """启动自动保存线程"""
-        if self._running:
-            return
-        self._running = True
-        self._thread = threading.Thread(target=self._save_loop, daemon=True)
-        self._thread.start()
-        print("[AutoSave] 自动保存已启动，每30秒保存一次")
+        if not self.enabled:
+            self._stop.clear()
+            self._thread = threading.Thread(target=self._loop, daemon=True)
+            self._thread.start()
 
     def stop(self):
-        """停止自动保存"""
-        self._running = False
+        self._stop.set()
         if self._thread:
-            self._thread.join(timeout=5)
+            self._thread.join()
 
-    def _save_loop(self):
-        """保存循环"""
-        while self._running:
-            try:
-                time.sleep(SAVE_INTERVAL)
-                if self._running:
-                    self._save_state()
-            except Exception as e:
-                print(f"[AutoSave] 保存失败: {e}")
+    def _loop(self):
+        while not self._stop.wait(SAVE_INTERVAL):
+            self._save_state()
 
     def _save_state(self):
-        """保存当前会议状态"""
-        from database import SessionLocal
-        from models import Committee, Delegation, User, Motion, SpeakerEntry, RollCall, AgendaItem, Directive, Document, Update, SpeechRecord
-        from models.timeline import Timeline
-        from models.vote import Vote, VoteRecord
-
-        db = SessionLocal()
-        try:
-            state = {
-                "saved_at": datetime.now().isoformat(),
-                "committees": [],
-                "delegations": [],
-                "users": [],
-                "motions": [],
-                "speakers": [],
-                "rollcall": [],
-                "agenda": [],
-                "directives": [],
-                "documents": [],
-                "updates": [],
-                "speech_records": [],
-                "timelines": [],
-                "votes": [],
-                "vote_records": []
-            }
-
-            # 保存委员会
-            for c in db.query(Committee).all():
-                state["committees"].append({
-                    "id": c.id, "name": c.name, "features": c.features
-                })
-
-            # 保存代表团
-            for d in db.query(Delegation).all():
-                state["delegations"].append({
-                    "id": d.id, "name": d.name, "committee_id": d.committee_id
-                })
-
-            # 保存用户
-            # 不写 password_hash：自动保存文件长期留在磁盘上，一旦泄露就等于交出
-            # 全部密码哈希（可离线爆破）。密码本身由数据库负责，恢复后另行设置。
-            for u in db.query(User).all():
-                state["users"].append({
-                    "id": u.id, "username": u.username,
-                    "role": u.role, "seat": u.seat, "created_by": u.created_by, "committee_id": u.committee_id,
-                    "delegation_id": u.delegation_id, "is_leader": u.is_leader
-                })
-
-            # 保存动议
-            for m in db.query(Motion).all():
-                state["motions"].append({
-                    "id": m.id, "committee_id": m.committee_id, "type": m.type,
-                    "topic": m.topic, "unit_duration": m.unit_duration,
-                    "total_duration": m.total_duration, "status": m.status,
-                    "proposer_delegation_id": m.proposer_delegation_id,
-                    "proposer_delegate_id": m.proposer_delegate_id
-                })
-
-            # 保存发言名单
-            for s in db.query(SpeakerEntry).all():
-                state["speakers"].append({
-                    "id": s.id, "motion_id": s.motion_id, "delegation_id": s.delegation_id,
-                    "delegate_id": s.delegate_id, "order": s.order, "has_spoken": s.has_spoken,
-                    "duration": s.duration, "content": s.content
-                })
-
-            # 保存点名
-            for r in db.query(RollCall).all():
-                state["rollcall"].append({
-                    "id": r.id, "committee_id": r.committee_id, "delegation_id": r.delegation_id,
-                    "delegate_id": r.delegate_id, "is_present": r.is_present
-                })
-
-            # 保存议程
-            for a in db.query(AgendaItem).all():
-                state["agenda"].append({
-                    "id": a.id, "committee_id": a.committee_id, "title": a.title,
-                    "level": a.level, "order": a.order, "is_active": a.is_active
-                })
-
-            # 保存指令
-            for d in db.query(Directive).all():
-                state["directives"].append({
-                    "id": d.id, "committee_id": d.committee_id, "delegation_id": d.delegation_id,
-                    "drafter": d.drafter, "secrecy": d.secrecy,
-                    "content": d.content, "status": d.status
-                })
-
-            # 保存文件
-            for d in db.query(Document).all():
-                state["documents"].append({
-                    "id": d.id, "committee_id": d.committee_id, "delegation_id": d.delegation_id,
-                    "drafter": d.drafter, "doc_type": d.doc_type, "title": d.title,
-                    "content": d.content, "file_path": d.file_path,
-                    "signing_countries": d.signing_countries, "secrecy": d.secrecy
-                })
-
-            # 保存局势更新
-            for u in db.query(Update).all():
-                state["updates"].append({
-                    "id": u.id, "committee_id": u.committee_id, "sender_id": u.sender_id,
-                    "title": u.title, "content": u.content, "type": u.type,
-                    "file_path": u.file_path, "visibility": u.visibility
-                })
-
-            # 保存发言记录
-            for s in db.query(SpeechRecord).all():
-                state["speech_records"].append({
-                    "id": s.id, "delegation_id": s.delegation_id, "committee_id": s.committee_id,
-                    "motion_id": s.motion_id, "duration": s.duration
-                })
-
-            # 保存时间线
-            for t in db.query(Timeline).all():
-                state["timelines"].append({
-                    "id": t.id, "committee_id": t.committee_id,
-                    "conference_date": t.conference_date.isoformat() if t.conference_date else None,
-                    "hours_per_day": t.hours_per_day,
-                    "last_updated": t.last_updated.isoformat() if t.last_updated else None
-                })
-
-            # 保存投票
-            for v in db.query(Vote).all():
-                state["votes"].append({
-                    "id": v.id, "committee_id": v.committee_id, "title": v.title,
-                    "rule": v.rule, "custom_rule": v.custom_rule,
-                    "status": v.status, "veto_enabled": v.veto_enabled,
-                    "ended_at": v.ended_at.isoformat() if v.ended_at else None
-                })
-
-            # 保存投票记录
-            for r in db.query(VoteRecord).all():
-                state["vote_records"].append({
-                    "id": r.id, "vote_id": r.vote_id, "delegation_id": r.delegation_id,
-                    "choice": r.choice, "has_veto": r.has_veto, "is_observer": r.is_observer,
-                    "can_vote": r.can_vote, "voted_at": r.voted_at.isoformat() if r.voted_at else None
-                })
-
-            # 写入文件
-            save_file = os.path.join(SAVE_DIR, "meeting_state.json")
-            with open(save_file, "w", encoding="utf-8") as f:
-                json.dump(state, f, ensure_ascii=False, indent=2)
-
-        except Exception as e:
-            print(f"[AutoSave] 保存失败: {e}")
-        finally:
-            db.close()
+        with self._lock:
+            try:
+                with SessionLocal() as db:
+                    db.connection().exec_driver_sql("BEGIN")
+                    tables = {}
+                    for table in Base.metadata.sorted_tables:
+                        columns = [c for c in table.columns if c.name != "password_hash"]
+                        tables[table.name] = [dict(row) for row in db.execute(
+                            table.select().with_only_columns(*columns)).mappings()]
+                files = {}
+                for relative in set(referenced_files(tables)):
+                    src = file_path(relative)
+                    stat = src.stat()
+                    key = (relative, stat.st_mtime_ns, stat.st_size)
+                    sha = self._cache.get(key)
+                    if not sha or not (SAVE_DIR / "objects" / sha).exists():
+                        data = src.read_bytes()
+                        sha = digest(data)
+                        atomic_write(SAVE_DIR / "objects" / sha, data)
+                        self._cache[key] = sha
+                    files[relative] = sha
+                stamp = datetime.now(timezone.utc).isoformat()
+                state = dict(format=2, saved_at=stamp, tables=tables, files=files)
+                state["checksum"] = digest(canonical(state))
+                if CURRENT.exists():
+                    try:
+                        load_snapshot(CURRENT)
+                    except (ValueError, KeyError, TypeError):
+                        # Preserve invalid or legacy files separately for manual recovery.
+                        atomic_write(SAVE_DIR / f"unverified-{uuid4().hex}.json", CURRENT.read_bytes())
+                    else:
+                        atomic_write(PREVIOUS, CURRENT.read_bytes())
+                atomic_write(CURRENT, canonical(state))
+                self.last_save, self.error = stamp, None
+                return True
+            except Exception as exc:
+                self.error = type(exc).__name__
+                logger.exception("快照写入失败，保留上次成功版本")
+                return False
 
     def restore_state(self):
-        """恢复上次保存的状态"""
-        save_file = os.path.join(SAVE_DIR, "meeting_state.json")
-        if not os.path.exists(save_file):
-            print("[AutoSave] 未找到保存文件，跳过恢复")
-            return False
-        try:
-            with open(save_file, "r", encoding="utf-8") as f:
-                state = json.load(f)
-            print(f"[AutoSave] 找到保存于 {state.get('saved_at', '未知')} 的状态")
-            from database import SessionLocal
-            from models import Committee, Delegation, User, Motion, SpeakerEntry, RollCall, AgendaItem, Directive, Document, Update, SpeechRecord
-            from models.timeline import Timeline
-            from models.vote import Vote, VoteRecord
-
-            db = SessionLocal()
-            try:
-                # 检查数据库是否已有数据
-                if db.query(User).count() > 0:
-                    print("[AutoSave] 数据库已有数据，跳过恢复")
-                    db.close()
-                    return False
-
-                # 恢复委员会
-                for c in state.get("committees", []):
-                    db.add(Committee(id=c["id"], name=c["name"], features=c.get("features")))
-
-                # 恢复代表团
-                for d in state.get("delegations", []):
-                    db.add(Delegation(id=d["id"], name=d["name"], committee_id=d["committee_id"]))
-
-                # 恢复用户
-                # password_hash 已不再随状态保存；为兼容旧存档，旧文件里仍带该字段时沿用，
-                # 否则写入一个随机生成的哈希——任何人都无法用它登录，需重新设置密码。
-                fallback_hash = None
-                for u in state.get("users", []):
-                    if not u.get("password_hash") and fallback_hash is None:
-                        import secrets
-                        from services import hash_password
-                        fallback_hash = hash_password(secrets.token_urlsafe(32))
-                    db.add(User(
-                        id=u["id"], username=u["username"],
-                        password_hash=u.get("password_hash") or fallback_hash,
-                        role=u["role"], seat=u.get("seat"), created_by=u.get("created_by"),
-                        committee_id=u.get("committee_id"), delegation_id=u.get("delegation_id"),
-                        is_leader=u.get("is_leader", False)
-                    ))
-
-                # 恢复动议
-                for m in state.get("motions", []):
-                    db.add(Motion(
-                        id=m["id"], committee_id=m["committee_id"], type=m["type"],
-                        topic=m.get("topic"), unit_duration=m.get("unit_duration"),
-                        total_duration=m.get("total_duration"), status=m.get("status", "pending"),
-                        proposer_delegation_id=m.get("proposer_delegation_id"),
-                        proposer_delegate_id=m.get("proposer_delegate_id")
-                    ))
-
-                # 恢复发言名单
-                for s in state.get("speakers", []):
-                    db.add(SpeakerEntry(
-                        id=s["id"], motion_id=s["motion_id"], delegation_id=s["delegation_id"],
-                        delegate_id=s.get("delegate_id"), order=s.get("order", 0),
-                        has_spoken=s.get("has_spoken", 0), duration=s.get("duration", 0),
-                        content=s.get("content")
-                    ))
-
-                # 恢复点名
-                for r in state.get("rollcall", []):
-                    db.add(RollCall(
-                        id=r.get("id"), committee_id=r["committee_id"], delegation_id=r["delegation_id"],
-                        delegate_id=r.get("delegate_id"), is_present=r.get("is_present", False)
-                    ))
-
-                # 恢复议程
-                for a in state.get("agenda", []):
-                    db.add(AgendaItem(
-                        id=a["id"], committee_id=a["committee_id"], title=a["title"],
-                        level=a.get("level", 1), order=a.get("order", 0),
-                        is_active=a.get("is_active", False)
-                    ))
-
-                # 恢复指令
-                for d in state.get("directives", []):
-                    db.add(Directive(
-                        id=d["id"], committee_id=d["committee_id"], delegation_id=d["delegation_id"],
-                        drafter=d["drafter"],
-                        secrecy=d.get("secrecy", "public"), content=d.get("content"),
-                        status=d.get("status", "unread")
-                    ))
-
-                # 恢复文件
-                for d in state.get("documents", []):
-                    db.add(Document(
-                        id=d["id"], committee_id=d["committee_id"], delegation_id=d["delegation_id"],
-                        drafter=d["drafter"], doc_type=d["doc_type"], title=d["title"],
-                        content=d.get("content"), file_path=d.get("file_path"),
-                        signing_countries=d.get("signing_countries"), secrecy=d.get("secrecy", "public")
-                    ))
-
-                # 恢复局势更新
-                for u in state.get("updates", []):
-                    db.add(Update(
-                        id=u["id"], committee_id=u["committee_id"], sender_id=u["sender_id"],
-                        title=u["title"], content=u.get("content"), type=u.get("type", "text"),
-                        file_path=u.get("file_path"), visibility=u.get("visibility", [])
-                    ))
-
-                # 恢复发言记录
-                for s in state.get("speech_records", []):
-                    db.add(SpeechRecord(
-                        id=s.get("id"), delegation_id=s["delegation_id"], committee_id=s["committee_id"],
-                        motion_id=s.get("motion_id"), duration=s.get("duration", 0)
-                    ))
-                # 恢复时间线
-                for t in state.get("timelines", []):
-                    from datetime import date as date_type
-                    conf_date = None
-                    if t.get("conference_date"):
-                        try:
-                            conf_date = date_type.fromisoformat(t["conference_date"])
-                        except (ValueError, TypeError):
-                            pass
-                    db.add(Timeline(
-                        id=t["id"], committee_id=t["committee_id"],
-                        conference_date=conf_date,
-                        hours_per_day=t.get("hours_per_day", 1.0)
-                    ))
-
-                # 恢复投票
-                for v in state.get("votes", []):
-                    ended_at = None
-                    if v.get("ended_at"):
-                        try:
-                            ended_at = datetime.fromisoformat(v["ended_at"])
-                        except (ValueError, TypeError):
-                            pass
-                    db.add(Vote(
-                        id=v["id"], committee_id=v["committee_id"], title=v["title"],
-                        rule=v.get("rule", "qualified_majority"), custom_rule=v.get("custom_rule"),
-                        status=v.get("status", "pending"), veto_enabled=v.get("veto_enabled", False),
-                        ended_at=ended_at
-                    ))
-
-                # 恢复投票记录
-                for r in state.get("vote_records", []):
-                    voted_at = None
-                    if r.get("voted_at"):
-                        try:
-                            voted_at = datetime.fromisoformat(r["voted_at"])
-                        except (ValueError, TypeError):
-                            pass
-                    db.add(VoteRecord(
-                        id=r["id"], vote_id=r["vote_id"], delegation_id=r["delegation_id"],
-                        choice=r.get("choice"), has_veto=r.get("has_veto", False),
-                        is_observer=r.get("is_observer", False), can_vote=r.get("can_vote", True),
-                        voted_at=voted_at
-                    ))
-
-                db.commit()
-                print("[AutoSave] 状态恢复成功")
-                return True
-
-            except Exception as e:
-                db.rollback()
-                print(f"[AutoSave] 恢复失败: {e}")
+        with SessionLocal() as db:
+            if any(db.execute(t.select().limit(1)).first() for t in Base.metadata.sorted_tables):
                 return False
-            finally:
-                db.close()
+            if not CURRENT.exists() and not PREVIOUS.exists():
+                return False
+            if not DEFAULT_ADMIN_PASSWORD:
+                raise RuntimeError("空库快照恢复需显式设置 DEFAULT_ADMIN_PASSWORD")
+            admin_password = DEFAULT_ADMIN_PASSWORD
+            validate_password_strength(admin_password)
+            try:
+                state = recovery_candidate(CURRENT)
+            except (OSError, ValueError, KeyError, TypeError):
+                if not PREVIOUS.exists():
+                    raise RuntimeError("无可用快照，已停止启动，避免覆盖原始数据")
+                state = recovery_candidate(PREVIOUS)
+                logger.warning("使用上一份校验通过的快照 %s", state["saved_at"])
+            tables = state["tables"]
+            for relative, sha in state["files"].items():
+                data = (SAVE_DIR / "objects" / sha).read_bytes()
+                target = file_path(relative)
+                if digest(data) != sha or (target.exists() and digest(target.read_bytes()) != sha):
+                    raise ValueError("快照附件损坏或与已有附件冲突")
+                if not target.exists():
+                    atomic_write(target, data)
+            placeholder = hash_password(secrets.token_urlsafe(32))
+            for table in Base.metadata.sorted_tables:
+                rows = tables[table.name]
+                for row in rows:
+                    if table.name == "users":
+                        row["password_hash"] = placeholder
+                        if row["username"] == DEFAULT_ADMIN_USERNAME:
+                            if row["role"] != "admin":
+                                raise ValueError("恢复管理员账号与非管理员重名")
+                            row["password_hash"] = hash_password(admin_password)
+                    if set(row) != set(table.columns.keys()):
+                        raise ValueError(f"快照字段不匹配 {table.name}")
+                    for col in table.columns:
+                        if row[col.name] is None:
+                            continue
+                        if isinstance(col.type, UTCDateTime):
+                            row[col.name] = datetime.fromisoformat(row[col.name])
+                        elif isinstance(col.type, Date):
+                            row[col.name] = date.fromisoformat(row[col.name])
+                if rows:
+                    db.execute(table.insert(), rows)
+            db.commit()
+            self.last_save = state["saved_at"]
+            logger.warning("恢复完成。除恢复管理员外，其余用户需要重设口令。")
+            return True
 
-        except Exception as e:
-            print(f"[AutoSave] 读取保存文件失败: {e}")
-            return False
 
-
-# 全局实例
 auto_saver = AutoSaver()

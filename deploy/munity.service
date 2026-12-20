@@ -1,23 +1,23 @@
 [Unit]
-Description=MUNITY OS Backend
+Description=MUNITY OS
 After=network.target
 
 [Service]
-Type=simple
-User=deploy
-Group=deploy
-WorkingDirectory=/home/deploy/mun-os/backend
-ExecStart=/usr/bin/python3 -m uvicorn main:app --host 127.0.0.1 --port 8000
-Restart=always
-RestartSec=3
+User=munity
+Group=munity
+WorkingDirectory=/opt/munity/current/backend
+EnvironmentFile=/etc/munity/munity.env
 Environment=PYTHONUNBUFFERED=1
-Environment=ENV=production
-EnvironmentFile=-/etc/munity/munity.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/munity/current/venv/bin/python -m uvicorn main:app --workers 1 --host 127.0.0.1 --port 8000 --no-access-log
+Restart=on-failure
+RestartSec=5
+UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/home/deploy/mun-os/backend
+ReadWritePaths=/var/lib/munity
 
 [Install]
 WantedBy=multi-user.target

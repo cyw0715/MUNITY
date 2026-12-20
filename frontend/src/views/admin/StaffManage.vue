@@ -27,9 +27,10 @@
             {{ new Date(row.created_at).toLocaleString('zh-CN') }}
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="220">
+        <el-table-column label="操作" width="320">
           <template #default="{ row }">
             <el-button size="small" @click="showAssignDialog(row)">分配委员会</el-button>
+            <el-button size="small" @click="resetStaff(row)">重置密码</el-button>
             <el-button size="small" type="danger" @click="handleDelete(row)">删除</el-button>
           </template>
         </el-table-column>
@@ -80,9 +81,23 @@
 </template>
 
 <script setup>
+import {
+  ElButton, ElCard, ElDialog, ElForm, ElFormItem,
+  ElInput, ElMessage, ElMessageBox, ElOption, ElSelect,
+  ElTable, ElTableColumn, ElTag
+} from 'element-plus'
 import { ref, onMounted } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
 import api from '../../api'
+
+async function resetStaff(row) {
+  const result = await ElMessageBox.prompt('请输入新密码', '重设 ' + row.username + ' 的密码',
+    { inputType: 'password', inputPattern: /^.{8,}$/, inputErrorMessage: '至少 8 位' }).catch(() => null)
+  if (!result) return
+  try {
+    await api.put('/api/admin/staff/' + row.id + '/password', { password: result.value })
+    ElMessage.success('密码已重置')
+  } catch (e) { ElMessage.error(e.response?.data?.detail || '重置失败') }
+}
 
 const staffList = ref([])
 const committees = ref([])

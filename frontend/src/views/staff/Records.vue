@@ -1,5 +1,6 @@
 <template>
   <div class="animate-fade-in">
+    <el-alert v-if="loadError" type="warning" :title="loadError" />
     <el-tabs v-model="activeTab">
       <el-tab-pane label="发言历史" name="speech">
         <el-row :gutter="16">
@@ -35,7 +36,7 @@
                 <el-table-column label="内容" min-width="150">
                   <template #default="{ row }">
                     <el-button v-if="row.content" size="small" text @click="showSpeechContent(row)">查看</el-button>
-                    <span v-else style="color: #999">无</span>
+                    <span v-else style="color: #999">{{ row.legacy_unmatched ? "旧记录待核对" : "无" }}</span>
                   </template>
                 </el-table-column>
                 <el-table-column prop="created_at" label="时间" width="160">
@@ -44,6 +45,7 @@
                   </template>
                 </el-table-column>
               </el-table>
+              <el-button v-if="canLoadMore" :loading="loadingOlder" @click="loadOlder">加载更早发言</el-button>
             </el-card>
           </el-col>
         </el-row>
@@ -132,6 +134,11 @@
 </template>
 
 <script setup>
+import {
+  ElAlert, ElButton, ElCard, ElCol, ElDialog,
+  ElEmpty, ElRow, ElTabPane, ElTable, ElTableColumn,
+  ElTabs, ElTag
+} from 'element-plus'
 import { ref, computed, onMounted } from 'vue'
 import api from '../../api'
 
@@ -207,25 +214,39 @@ const delegateStats = computed(() => {
   return Object.values(stats).map(s => ({ ...s, total: s.directives + s.documents }))
 })
 
-async function loadData() {
+const canLoadMore = computed(() => speechRecords.value.length && speechRecords.value.length % 50 === 0 && !exhausted.value)
+const loadingOlder = ref(false)
+const exhausted = ref(false)
+async function loadOlder() {
+  if (loadingOlder.value) return
+  loadingOlder.value = true
   try {
-    const [sRes, rRes, dRes, docRes, delRes, delegateRes] = await Promise.all([
-      api.get('/api/staff/records/stats'),
-      api.get('/api/staff/records'),
-      api.get('/api/staff/directives'),
-      api.get('/api/staff/documents'),
-      api.get('/api/staff/delegations'),
-      api.get('/api/staff/delegates')
-    ])
-    speechStats.value = sRes.data
-    speechRecords.value = rRes.data
-    directives.value = dRes.data
-    documents.value = docRes.data
-    delegations.value = delRes.data
-    delegates.value = delegateRes.data
-  } catch (e) {
-    console.error(e)
-  }
+    const { data } = await api.get('/api/staff/records', {
+      params: { limit: 50, before_id: speechRecords.value.at(-1).id }
+    })
+    speechRecords.value.push(...data)
+    exhausted.value = data.length < 50
+  } catch {
+    loadError.value = '更早发言加载失败，请重试'
+  } finally { loadingOlder.value = false }
+}
+const loadError = ref('')
+async function loadData() {
+  const sections = [
+    ['records/stats', speechStats, '统计'], ['records?limit=50', speechRecords, '发言'],
+    ['directives', directives, '指令'], ['documents', documents, '文件'],
+    ['delegations', delegations, '代表团'], ['delegates', delegates, '代表']
+  ]
+  const errors = []
+  await Promise.all(sections.map(async ([path, target, title]) => {
+    try {
+      target.value = (await api.get('/api/staff/' + path)).data
+    } catch (error) {
+      if (path === 'directives' && error.response?.status === 403) target.value = []
+      else errors.push(title)
+    }
+  }))
+  loadError.value = errors.length ? errors.join('、') + '加载失败，请刷新重试' : ''
 }
 
 onMounted(loadData)

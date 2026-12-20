@@ -1,6 +1,6 @@
-from sqlalchemy import Column, Integer, String, Text, DateTime, JSON, ForeignKey
+from sqlalchemy import Column, Integer, String, Text, JSON, ForeignKey
 from datetime import datetime, timezone
-from database import Base
+from database import Base, UTCDateTime as DateTime
 
 
 class Update(Base):
@@ -13,5 +13,7 @@ class Update(Base):
     content = Column(Text, nullable=True)
     type = Column(String(20), default="text")  # text / file
     file_path = Column(String(500), nullable=True)
+    source_document_id = Column(Integer, nullable=True, index=True)
+    withdrawn = Column(Integer, default=0, nullable=False)
     visibility = Column(JSON, default=list)  # 可见代表ID列表，空=全部可见
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))

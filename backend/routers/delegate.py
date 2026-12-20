@@ -4,8 +4,9 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 from typing import List
 from pydantic import BaseModel
-from datetime import datetime
+from datetime import datetime, timezone
 import os
+from config import DATA_DIR
 import uuid
 import logging
 from database import get_db
@@ -21,7 +22,6 @@ from utils.document_types import (
     find_document_type,
     resolve_document_types,
     ENDORSEMENT_REQUIRED,
-    ENDORSEMENT_OPTIONAL,
 )
 
 logger = logging.getLogger(__name__)
@@ -213,7 +213,7 @@ async def submit_document(
         secrecy = "public"
 
     endorsement_data = {}
-    now_str = datetime.utcnow().isoformat()
+    now_str = datetime.now(timezone.utc).isoformat()
     if endorsing_list:
         for ed_id in endorsing_list:
             endorsement_data[str(ed_id)] = {"status": "pending", "note": "", "updated_at": now_str}
@@ -272,9 +272,13 @@ def list_my_documents(current_user: User = Depends(require_role("delegate")), db
     撤回只影响其他代表团看到的可见性。
     """
     delegation_id = get_delegate_info(current_user)
-    return db.query(Document).filter(
+    rows = db.query(Document).filter(
         Document.delegation_id == delegation_id
     ).order_by(Document.created_at.desc()).all()
+    fields = ("id", "delegation_id", "drafter", "doc_type", "title", "content", "revision",
+              "departments", "file_path", "signing_countries", "secrecy", "published",
+              "recalled", "endorsing_delegations", "created_at")
+    return [{key: getattr(row, key) for key in fields} for row in rows]
 
 
 # ==================== 联署管理 ====================
@@ -314,7 +318,7 @@ def list_endorsements(
             "delegation_name": del_obj.name if del_obj else "未知",
             "content": d.content,
             "departments": d.departments or [],
-            "file_path": d.file_path,
+            "file_path": d.file_path, "revision": d.revision,
             "secrecy": d.secrecy or "public",
             "status": my_status.get("status", "pending"),
             "note": my_status.get("note", ""),
@@ -332,6 +336,8 @@ async def review_endorsement(
     db: Session = Depends(get_db)
 ):
     """阁首审批联署：通过或拒绝"""
+    from sqlalchemy import text
+    db.execute(text("BEGIN IMMEDIATE"))
     if not current_user.is_leader:
         raise HTTPException(status_code=403, detail="只有阁首才能审批联署")
     delegation_id = get_delegate_info(current_user)
@@ -342,10 +348,12 @@ async def review_endorsement(
     doc = db.query(Document).filter(Document.id == doc_id).first()
     if not doc:
         raise HTTPException(status_code=404, detail="文件不存在")
+    if data.get("revision", 1) != doc.revision:
+        raise HTTPException(409, "文件已修订，请刷新后重新审批")
     if delegation_id not in (doc.endorsing_delegations or []):
         raise HTTPException(status_code=403, detail="当前代表团不在联署名单中")
     endorsement_data = doc.endorsement_data or {}
-    endorsement_data[str(delegation_id)] = {"status": status, "note": note, "updated_at": datetime.utcnow().isoformat()}
+    endorsement_data[str(delegation_id)] = {"status": status, "note": note, "updated_at": datetime.now(timezone.utc).isoformat()}
     doc.endorsement_data = endorsement_data
     from sqlalchemy.orm.attributes import flag_modified
     flag_modified(doc, "endorsement_data")
@@ -376,9 +384,6 @@ async def review_endorsement(
             "type": "endorsement_reviewed",
             "doc_id": doc.id,
             "title": doc.title,
-            "status": status,
-            "note": note,
-            "reviewer_delegation_id": delegation_id
         }, db)
     except Exception as e:
         logger.error(f"review_endorsement send_to_delegation error: {e}")
@@ -401,8 +406,6 @@ async def review_endorsement(
         result_type = "approved" if all_approved else "rejected"
         label = "已全部通过" if all_approved else "未通过（有代表团拒绝联署）"
         logger.info(f"联署完成: doc={doc.id} title={doc.title} result={result_type}")
-        import sys
-        print(f"[ENDORSEMENT_COMPLETED] doc={doc.id} title={doc.title} result={result_type} sending to committee staff...", flush=True)
         # 仅推送到学团端（不对代表开放）
         try:
             await ws_manager.send_to_committee_staff(doc.committee_id, {
@@ -473,6 +476,7 @@ def list_updates_for_me(
 
     # 获取所有类型的更新（文本和文件）
     all_updates = db.query(Update).filter(
+        Update.withdrawn == 0,
         Update.committee_id == delegation.committee_id
     ).order_by(Update.created_at.desc()).all()
 
@@ -527,6 +531,7 @@ def list_meeting_files_for_me(
 
     # 只获取文件类型的更新
     all_updates = db.query(Update).filter(
+        Update.withdrawn == 0,
         Update.committee_id == delegation.committee_id,
         Update.type == "file"
     ).order_by(Update.created_at.desc()).all()
@@ -597,7 +602,7 @@ def get_me(current_user: User = Depends(require_role("delegate")), db: Session =
     }
 # ==================== 文件上传/下载 ====================
 
-UPLOAD_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "uploads")
+UPLOAD_DIR = str(DATA_DIR / "uploads")
 
 
 @router.post("/upload-document")
@@ -676,13 +681,13 @@ def download_file(
         # 阁首的联署文件、以及本代表团自己的提交除外
         if not (is_endorsement_leader or is_own_submission) and filename in recalled_file_paths(db, my_committee):
             raise HTTPException(status_code=403, detail="该文件已被撤回")
-        # 已入库文件按委员会隔离；未入库临时上传放行（UUID 不可猜测）
-        if docs or updates:
-            allowed = any(d.committee_id == my_committee for d in docs) or any(
-                u.committee_id == my_committee for u in updates
-            )
-            if not allowed:
-                raise HTTPException(status_code=403, detail="无权下载此文件")
+        visible = any(u.committee_id == my_committee and not u.withdrawn
+                      and (not u.visibility or user.id in u.visibility) for u in updates)
+        if not (is_endorsement_leader or is_own_submission or visible):
+            raise HTTPException(403, "无权下载此文件")
+    elif user.role == "staff":
+        from routers.staff import download_file as staff_download
+        return staff_download(filename, db, credentials)
 
     original_name = original_display_name(filename)
     return FileResponse(filepath, filename=original_name)
@@ -691,7 +696,7 @@ def download_file(
 # ==================== 议程查看 ====================
 
 @router.get("/agenda", response_model=List[AgendaItemOut])
-def list_agenda(current_user: User = Depends(require_role("delegate")), db: Session = Depends(get_db)):
+def list_agenda(current_user: User = Depends(require_feature("agenda", "delegate")), db: Session = Depends(get_db)):
     """代表查看议程（只读）"""
     delegation_id = get_delegate_info(current_user)
     delegation = db.query(Delegation).filter(Delegation.id == delegation_id).first()
@@ -710,7 +715,7 @@ from datetime import timedelta
 
 @router.get("/timeline")
 def get_delegate_timeline(
-    current_user: User = Depends(require_role("delegate")),
+    current_user: User = Depends(require_feature("timeline", "delegate")),
     db: Session = Depends(get_db)
 ):
     """代表查看当前会议日期"""
@@ -731,13 +736,15 @@ def get_delegate_timeline(
         }
     
     # 计算当前会议日期
-    now = datetime.utcnow()
+    now = datetime.now(timezone.utc)
     elapsed_hours = (now - timeline.last_updated).total_seconds() / 3600
     elapsed_days = elapsed_hours * timeline.hours_per_day
     current_date = timeline.conference_date + timedelta(days=elapsed_days)
     
     return {
         "has_timeline": True,
+        "server_time": now.isoformat(),
+        "last_updated": timeline.last_updated.isoformat(),
         "conference_date": timeline.conference_date.isoformat(),
         "days_per_hour": timeline.hours_per_day,
         "current_date": current_date.isoformat()

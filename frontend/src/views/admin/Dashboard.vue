@@ -65,6 +65,11 @@
 </template>
 
 <script setup>
+import {
+  ElAvatar, ElBreadcrumb, ElBreadcrumbItem, ElButton, ElDropdown,
+  ElDropdownItem, ElDropdownMenu, ElIcon, ElMenu, ElMenuItem,
+  ElTooltip
+} from 'element-plus'
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore } from '../../stores/auth'

@@ -5,10 +5,9 @@ from pydantic import BaseModel
 from database import get_db
 from models.user import User
 from models.committee import Committee
-from models.delegation import Delegation
 from schemas.user import UserCreate, UserOut
 from schemas.committee import CommitteeCreate, CommitteeOut, CommitteeUpdate
-from schemas.delegation import DelegationCreate, DelegationOut
+from services.websocket_manager import ws_manager
 from services import hash_password, require_role, validate_password_strength
 from utils.committee_logo import save_logo, delete_logo_file
 
@@ -42,15 +41,14 @@ def create_staff(
         committee_id=user_data.committee_id
     )
     db.add(staff)
-    db.commit()
-    db.refresh(staff)
+    db.flush()
 
     # 同时写入 staff_committees 关联表（如果指定了委员会）
     if user_data.committee_id:
         from sqlalchemy import text
         ins = text("INSERT OR IGNORE INTO staff_committees (staff_id, committee_id) VALUES (:sid, :cid)")
         db.execute(ins, {"sid": staff.id, "cid": user_data.committee_id})
-        db.commit()
+    db.commit()
 
     return staff
 
@@ -70,6 +68,7 @@ def delete_staff(
     db.execute(text("DELETE FROM staff_committees WHERE staff_id = :sid"), {"sid": staff_id})
     db.delete(staff)
     db.commit()
+    ws_manager.forget_user(staff_id)
     return {"message": "删除成功"}
 
 
@@ -206,6 +205,13 @@ def delete_committee(
     # 获取该委员会下的代表团
     delegation_ids = [d.id for d in db.query(Delegation).filter(Delegation.committee_id == committee_id).all()]
 
+    from models.motion import MainSpeaker
+    from pathlib import Path
+    from config import DATA_DIR
+    from utils.security import safe_join
+    attachments = {r[0] for model in (Document, Update) for r in db.query(model.file_path).filter(
+        model.committee_id == committee_id, model.file_path.isnot(None))}
+    db.query(MainSpeaker).filter_by(committee_id=committee_id).delete()
     # 删除发言记录
     db.query(SpeechRecord).filter(SpeechRecord.committee_id == committee_id).delete()
     # 删除局势更新
@@ -236,6 +242,7 @@ def delete_committee(
         db.query(SpeakerEntry).filter(SpeakerEntry.motion_id == m.id).delete()
         db.delete(m)
 
+    removed_users = [uid for uid, in db.query(User.id).filter(User.role == "delegate", User.delegation_id.in_(delegation_ids))]
     # 删除代表
     if delegation_ids:
         db.query(User).filter(User.role == "delegate", User.delegation_id.in_(delegation_ids)).delete()
@@ -260,6 +267,32 @@ def delete_committee(
     db.commit()
     # 一并清理图标文件，避免遗留孤儿文件
     delete_logo_file(logo_file)
+    ws_manager.remove_committee(committee_id)
+    for uid in removed_users:
+        ws_manager.forget_user(uid)
+    staging = DATA_DIR / "staging" / str(committee_id)
+    if staging.is_dir():
+        try:
+            from uuid import uuid4
+            retired = DATA_DIR / "retired" / str(committee_id)
+            retired.mkdir(mode=0o700, parents=True, exist_ok=True)
+            staging.rename(retired / ("staging-" + uuid4().hex))
+        except OSError:
+            import logging
+            logging.getLogger(__name__).exception("暂存文件移交保留区失败")
+    # Retain archives and previous snapshots separately from live uploads.
+    for name in attachments:
+        if not name or any(db.query(m.id).filter_by(file_path=name).first() for m in (Document, Update)):
+            continue
+        try:
+            src = Path(safe_join(str(DATA_DIR / "uploads"), name))
+            trash = DATA_DIR / "retired" / str(committee_id)
+            trash.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if src.is_file() and not (trash / name).exists():
+                src.rename(trash / name)
+        except (OSError, HTTPException):
+            import logging
+            logging.getLogger(__name__).exception("附件移交保留区失败")
     return {"message": "删除成功"}
 
 
@@ -301,6 +334,7 @@ def assign_staff_to_committees(
     # 也更新 committee_id 字段为第一个委员会（兼容旧版）
     staff.committee_id = data.committee_ids[0] if data.committee_ids else None
     db.commit()
+    ws_manager.refresh_user(staff_id, data.committee_ids)
     return {"message": "分配成功", "committee_ids": data.committee_ids}
 
 
@@ -390,6 +424,7 @@ def assign_staff_to_committee(
 
     staff.committee_id = committee_id
     db.commit()
+    ws_manager.refresh_user(staff_id, [c.id for c in staff.staff_committees_rel])
     return {"message": "分配成功"}
 
 
@@ -418,3 +453,18 @@ async def force_reload(current_user: User = Depends(require_role("admin"))):
     online_users = len(ws_manager.active_connections)
     await ws_manager.broadcast({"type": "force_reload"})
     return {"message": f"已通知 {online_users} 位在线用户刷新页面", "online_users": online_users}
+
+class StaffPassword(BaseModel):
+    password: str
+
+
+@router.put("/staff/{staff_id}/password")
+def reset_staff_password(staff_id: int, data: StaffPassword,
+                         current_user: User = Depends(require_role("admin")), db: Session = Depends(get_db)):
+    staff = db.query(User).filter_by(role="staff", id=staff_id).first()
+    if not staff:
+        raise HTTPException(404, "学团不存在")
+    validate_password_strength(data.password)
+    staff.password_hash = hash_password(data.password)
+    db.commit()
+    return {"message": "口令已重设"}

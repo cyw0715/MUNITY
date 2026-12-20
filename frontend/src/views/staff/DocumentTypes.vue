@@ -90,8 +90,13 @@
 </template>
 
 <script setup>
+import {
+  ElAlert, ElButton, ElCard, ElDialog, ElDivider,
+  ElEmpty, ElForm, ElFormItem, ElInput, ElMessage,
+  ElMessageBox, ElRadio, ElRadioGroup, ElSwitch, ElTable,
+  ElTableColumn, ElTag
+} from 'element-plus'
 import { ref, onMounted } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
 import api from '../../api'
 import {
   ENDORSEMENT_LABELS,

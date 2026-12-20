@@ -1,7 +1,7 @@
-from sqlalchemy import Column, Integer, String, Text, DateTime, Boolean, ForeignKey, JSON
+from sqlalchemy import Column, Integer, String, Text, Boolean, ForeignKey
 from sqlalchemy.orm import relationship
 from datetime import datetime, timezone
-from database import Base
+from database import Base, UTCDateTime as DateTime
 import json
 
 
@@ -11,6 +11,7 @@ class AsyncMessage(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     committee_id = Column(Integer, ForeignKey("committees.id"), nullable=False)
+    batch_id = Column(String(32), nullable=True, index=True)
     sender_id = Column(Integer, ForeignKey("users.id"), nullable=False)
     
     # 旧字段 — 保留以便反向兼容

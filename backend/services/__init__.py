@@ -1,30 +1,35 @@
 from datetime import datetime, timedelta, timezone
-from jose import JWTError, jwt
-from passlib.context import CryptContext
-from fastapi import Depends, HTTPException, status
+import jwt
+import bcrypt
+from fastapi import Depends, HTTPException
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 from database import get_db
 from models.user import User
 from config import SECRET_KEY, ALGORITHM, ACCESS_TOKEN_EXPIRE_MINUTES
 
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 security = HTTPBearer()
 
 MIN_PASSWORD_LENGTH = 8
 
 
 def hash_password(password: str) -> str:
-    return pwd_context.hash(password)
+    return bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode("ascii")
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
-    return pwd_context.verify(plain_password, hashed_password)
+    try:
+        # Existing passlib bcrypt hashes used the first 72 bytes.
+        return bcrypt.checkpw(plain_password.encode()[:72], hashed_password.encode("ascii"))
+    except (ValueError, UnicodeError):
+        return False
 
 
 def validate_password_strength(password: str) -> None:
     if not password or len(password) < MIN_PASSWORD_LENGTH:
         raise HTTPException(status_code=400, detail=f"密码至少 {MIN_PASSWORD_LENGTH} 位")
+    if len(password.encode()) > 72:
+        raise HTTPException(status_code=400, detail="密码不能超过 72 个 UTF-8 字节")
     if password.lower() in {
         "admin123", "123456", "12345678", "password", "qwerty",
         "abc123", "111111", "123123", "iloveyou", "admin888",
@@ -43,7 +48,7 @@ def create_access_token(data: dict) -> str:
 def decode_token(token: str) -> dict:
     try:
         return jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-    except JWTError:
+    except jwt.InvalidTokenError:
         raise HTTPException(status_code=401, detail="无效的认证凭据")
 
 

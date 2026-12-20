@@ -1,11 +1,13 @@
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Query
 from fastapi.responses import FileResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from sqlalchemy.orm import Session
+from sqlalchemy import func, text
+from sqlalchemy.orm import Session, joinedload
 from typing import List, Optional
 from pydantic import BaseModel
 from datetime import datetime, timezone
 import os
+from config import DATA_DIR
 import uuid
 from database import get_db
 from models.user import User
@@ -19,8 +21,9 @@ from models.directive import Directive
 from models.document import Document
 from models.update import Update
 from schemas.user import UserOut
-from schemas.delegation import DelegationBase, DelegationCreate, DelegationOut
+from schemas.delegation import DelegationBase, DelegationOut
 from services import hash_password, require_role, require_feature, validate_password_strength
+from utils.file_parser import extract_text_from_file
 from utils.document_types import (
     resolve_document_types,
     find_document_type,
@@ -169,6 +172,8 @@ def set_delegate_leader(
     if not delegate:
         raise HTTPException(status_code=404, detail="代表不存在")
     # 验证代表属于当前委员会
+    if not delegate.delegation_id and delegate.created_by != current_user.id:
+        raise HTTPException(403, "无权管理该代表")
     if delegate.delegation_id:
         delegation = db.query(Delegation).filter(
             Delegation.id == delegate.delegation_id,
@@ -198,6 +203,8 @@ def update_delegate_seat(
     if not delegate:
         raise HTTPException(status_code=404, detail="代表不存在")
     # 验证代表属于当前委员会
+    if not delegate.delegation_id and delegate.created_by != current_user.id:
+        raise HTTPException(403, "无权管理该代表")
     if delegate.delegation_id:
         delegation = db.query(Delegation).filter(
             Delegation.id == delegate.delegation_id,
@@ -227,6 +234,8 @@ def reset_delegate_password(
     if not delegate:
         raise HTTPException(status_code=404, detail="代表不存在")
     # 验证代表属于当前委员会
+    if not delegate.delegation_id and delegate.created_by != current_user.id:
+        raise HTTPException(403, "无权管理该代表")
     if delegate.delegation_id:
         delegation = db.query(Delegation).filter(
             Delegation.id == delegate.delegation_id,
@@ -251,6 +260,8 @@ def delete_delegate(
     if not delegate:
         raise HTTPException(status_code=404, detail="代表不存在")
     # 验证代表属于当前委员会，避免跨委员会删除
+    if not delegate.delegation_id and delegate.created_by != current_user.id:
+        raise HTTPException(403, "无权管理该代表")
     if delegate.delegation_id:
         delegation = db.query(Delegation).filter(
             Delegation.id == delegate.delegation_id,
@@ -258,8 +269,11 @@ def delete_delegate(
         ).first()
         if not delegation:
             raise HTTPException(status_code=403, detail="无权操作此代表")
+    db.query(RollCall).filter_by(delegate_id=delegate.id).delete()
     db.delete(delegate)
     db.commit()
+    from services.websocket_manager import ws_manager
+    ws_manager.forget_user(delegate_id)
     return {"message": "删除成功"}
 
 
@@ -280,8 +294,16 @@ def assign_delegate_to_delegation(
     ).first()
     if not delegation:
         raise HTTPException(status_code=404, detail="代表团不存在或不属于当前委员会")
+    if delegate.delegation_id:
+        if not db.query(Delegation).filter_by(id=delegate.delegation_id, committee_id=committee_id).first():
+            raise HTTPException(403, "代表不属于当前会场")
+    elif delegate.created_by != current_user.id:
+        raise HTTPException(403, "无权操作未分配代表")
     delegate.delegation_id = delegation_id
+    db.query(RollCall).filter_by(delegate_id=delegate.id).update({"delegation_id": delegation_id})
     db.commit()
+    from services.websocket_manager import ws_manager
+    ws_manager.refresh_user(delegate.id, [committee_id])
     return {"message": "分配成功"}
 
 
@@ -335,6 +357,7 @@ class AgendaItemCreate(BaseModel):
     title: str
     level: int = 1
     order: int = 0
+    parent_id: Optional[int] = None
 
 
 class AgendaReorderItem(BaseModel):
@@ -359,8 +382,13 @@ class AgendaItemOut(BaseModel):
         from_attributes = True
 
 
+async def _agenda_changed(committee_id):
+    from services.websocket_manager import ws_manager
+    await ws_manager.broadcast_committee(committee_id, {"type": "agenda_changed", "action": "edited"})
+
+
 @router.get("/agenda", response_model=List[AgendaItemOut])
-def list_agenda(current_user: User = Depends(require_role("staff")), db: Session = Depends(get_db)):
+def list_agenda(current_user: User = Depends(require_feature("agenda", "staff")), db: Session = Depends(get_db)):
     committee_id = get_staff_committee(current_user)
     return db.query(AgendaItem).filter(
         AgendaItem.committee_id == committee_id
@@ -368,12 +396,24 @@ def list_agenda(current_user: User = Depends(require_role("staff")), db: Session
 
 
 @router.post("/agenda", response_model=AgendaItemOut)
-def create_agenda_item(
+async def create_agenda_item(
     data: AgendaItemCreate,
-    current_user: User = Depends(require_role("staff")),
+    current_user: User = Depends(require_feature("agenda", "staff")),
     db: Session = Depends(get_db)
 ):
     committee_id = get_staff_committee(current_user)
+    db.execute(text("BEGIN IMMEDIATE"))
+    rows = db.query(AgendaItem).filter_by(committee_id=committee_id).order_by(AgendaItem.order, AgendaItem.id).all()
+    position = len(rows)
+    if data.parent_id is not None:
+        idx = next((i for i, row in enumerate(rows) if row.id == data.parent_id), None)
+        if idx is None or rows[idx].level >= 5:
+            raise HTTPException(409, "上级议程不存在或层级已达上限")
+        data.level = rows[idx].level + 1
+        position = next((j for j in range(idx + 1, len(rows)) if rows[j].level < data.level), len(rows))
+    for i, row in enumerate(rows):
+        row.order = i + (i >= position)
+    data.order = position
     item = AgendaItem(
         committee_id=committee_id,
         title=data.title,
@@ -382,6 +422,7 @@ def create_agenda_item(
     )
     db.add(item)
     db.commit()
+    await _agenda_changed(committee_id)
     db.refresh(item)
     return item
 
@@ -391,60 +432,67 @@ class AgendaBatchImport(BaseModel):
 
 
 @router.post("/agenda/batch")
-def batch_import_agenda(
+async def batch_import_agenda(
     data: AgendaBatchImport,
-    current_user: User = Depends(require_role("staff")),
+    current_user: User = Depends(require_feature("agenda", "staff")),
     db: Session = Depends(get_db)
 ):
     """批量导入议程"""
     committee_id = get_staff_committee(current_user)
+    db.execute(text("BEGIN IMMEDIATE"))
     count = 0
+    offset = (db.query(func.max(AgendaItem.order)).filter_by(committee_id=committee_id).scalar() or 0) + 1
     for item_data in data.items:
         item = AgendaItem(
             committee_id=committee_id,
             title=item_data.title,
             level=item_data.level,
-            order=item_data.order
+            order=offset + count
         )
         db.add(item)
         count += 1
     db.commit()
+    await _agenda_changed(committee_id)
     return {"message": f"成功导入 {count} 项议程", "count": count}
 
 
 @router.delete("/agenda/batch/all")
-def delete_all_agenda(
-    current_user: User = Depends(require_role("staff")),
+async def delete_all_agenda(
+    current_user: User = Depends(require_feature("agenda", "staff")),
     db: Session = Depends(get_db)
 ):
     """删除所有议程"""
     committee_id = get_staff_committee(current_user)
+    db.execute(text("BEGIN IMMEDIATE"))
     count = db.query(AgendaItem).filter(
         AgendaItem.committee_id == committee_id
     ).delete()
     db.commit()
+    await _agenda_changed(committee_id)
     return {"message": f"已删除 {count} 项议程", "count": count}
 
 
 @router.put("/agenda/reorder")
-def reorder_agenda(
+async def reorder_agenda(
     data: AgendaReorderRequest,
-    current_user: User = Depends(require_role("staff")),
+    current_user: User = Depends(require_feature("agenda", "staff")),
     db: Session = Depends(get_db)
 ):
     """批量更新议程顺序和层级"""
     committee_id = get_staff_committee(current_user)
-    count = 0
-    for upd in data.items:
-        item = db.query(AgendaItem).filter(
-            AgendaItem.id == upd.id,
-            AgendaItem.committee_id == committee_id
-        ).first()
-        if item:
-            item.order = upd.order
-            item.level = upd.level
-            count += 1
+    db.execute(text("BEGIN IMMEDIATE"))
+    rows = {item.id: item for item in db.query(AgendaItem).filter_by(committee_id=committee_id)}
+    count = len(rows)
+    if len(data.items) != count or {item.id for item in data.items} != set(rows):
+        raise HTTPException(409, "议程已变化，请刷新后重试")
+    previous = 0
+    for order, upd in enumerate(sorted(data.items, key=lambda row: row.order)):
+        if not 1 <= upd.level <= min(5, previous + 1):
+            raise HTTPException(400, "议程层级不连续")
+        rows[upd.id].order = order
+        rows[upd.id].level = previous = upd.level
     db.commit()
+    await _agenda_changed(committee_id)
     return {"message": f"已更新 {count} 项议程顺序", "count": count}
 
 
@@ -453,14 +501,15 @@ class AgendaLevelUpdate(BaseModel):
 
 
 @router.put("/agenda/{item_id}/level")
-def update_agenda_level(
+async def update_agenda_level(
     item_id: int,
     data: AgendaLevelUpdate,
-    current_user: User = Depends(require_role("staff")),
+    current_user: User = Depends(require_feature("agenda", "staff")),
     db: Session = Depends(get_db)
 ):
     """更新单条议程的层级"""
     committee_id = get_staff_committee(current_user)
+    db.execute(text("BEGIN IMMEDIATE"))
     item = db.query(AgendaItem).filter(
         AgendaItem.id == item_id,
         AgendaItem.committee_id == committee_id
@@ -469,33 +518,52 @@ def update_agenda_level(
         raise HTTPException(status_code=404, detail="议程不存在")
     if data.level < 1 or data.level > 5:
         raise HTTPException(status_code=400, detail="层级必须在 1-5 之间")
+    ordered = db.query(AgendaItem).filter_by(committee_id=committee_id).order_by(AgendaItem.order, AgendaItem.id).all()
+    index = ordered.index(item)
+    if data.level > (ordered[index - 1].level if index else 0) + 1:
+        raise HTTPException(400, "缺少上级议程")
+    delta = data.level - item.level
+    for child in ordered[index + 1:]:
+        if child.level <= item.level:
+            break
+        child.level += delta
+        if child.level > 5:
+            raise HTTPException(400, "子议程层级超过上限")
     item.level = data.level
     db.commit()
+    await _agenda_changed(committee_id)
     return {"message": "层级已更新", "level": item.level}
 
 
 @router.delete("/agenda/{item_id}")
-def delete_agenda_item(
+async def delete_agenda_item(
     item_id: int,
-    current_user: User = Depends(require_role("staff")),
+    current_user: User = Depends(require_feature("agenda", "staff")),
     db: Session = Depends(get_db)
 ):
     committee_id = get_staff_committee(current_user)
+    db.execute(text("BEGIN IMMEDIATE"))
     item = db.query(AgendaItem).filter(
         AgendaItem.id == item_id,
         AgendaItem.committee_id == committee_id
     ).first()
     if not item:
         raise HTTPException(status_code=404, detail="议程不存在")
+    for child in db.query(AgendaItem).filter(AgendaItem.committee_id == committee_id,
+                                               AgendaItem.order > item.order).order_by(AgendaItem.order):
+        if child.level <= item.level:
+            break
+        child.level -= 1
     db.delete(item)
     db.commit()
+    await _agenda_changed(committee_id)
     return {"message": "删除成功"}
 
 
 @router.put("/agenda/{item_id}/activate")
 async def activate_agenda_item(
     item_id: int,
-    current_user: User = Depends(require_role("staff")),
+    current_user: User = Depends(require_feature("agenda", "staff")),
     db: Session = Depends(get_db)
 ):
     committee_id = get_staff_committee(current_user)
@@ -734,6 +802,8 @@ async def update_delegate_rollcall(
         raise HTTPException(status_code=404, detail="代表不存在")
 
     # 校验代表属于本委员会，避免跨委员会写入点名
+    if not delegate.delegation_id and delegate.created_by != current_user.id:
+        raise HTTPException(403, "无权管理该代表")
     if delegate.delegation_id:
         delegation = db.query(Delegation).filter(
             Delegation.id == delegate.delegation_id,
@@ -776,6 +846,14 @@ async def update_delegate_rollcall(
 
 # ==================== 会议主持 ====================
 
+def _check_speaker(db, committee_id, group_id, user_id):
+    if not db.query(Delegation.id).filter_by(id=group_id, committee_id=committee_id).first():
+        raise HTTPException(400, "代表团不属于当前会场")
+    if user_id is not None and not db.query(User.id).filter_by(
+            id=user_id, role="delegate", delegation_id=group_id).first():
+        raise HTTPException(400, "发言人不属于所选代表团")
+
+
 class MotionCreate(BaseModel):
     type: str  # moderated_caucus / unmoderated_caucus / speakers_list
     topic: str = ""
@@ -803,12 +881,14 @@ class MotionOut(BaseModel):
 @router.get("/motions")
 def list_motions(current_user: User = Depends(require_role("staff")), db: Session = Depends(get_db)):
     committee_id = get_staff_committee(current_user)
-    motions = db.query(Motion).filter(Motion.committee_id == committee_id).order_by(Motion.created_at.desc()).all()
+    motions = db.query(Motion).filter(Motion.committee_id == committee_id, Motion.status != "archived").order_by(Motion.created_at.desc()).all()
     
     result = []
+    groups = {d.id: d for d in db.query(Delegation).filter_by(committee_id=committee_id)}
+    users = {u.id: u for u in db.query(User).filter(User.id.in_({m.proposer_delegate_id for m in motions}))}
     for m in motions:
-        delegation = db.query(Delegation).filter(Delegation.id == m.proposer_delegation_id).first() if m.proposer_delegation_id else None
-        delegate = db.query(User).filter(User.id == m.proposer_delegate_id).first() if m.proposer_delegate_id else None
+        delegation = groups.get(m.proposer_delegation_id)
+        delegate = users.get(m.proposer_delegate_id)
         result.append({
             "id": m.id,
             "committee_id": m.committee_id,
@@ -824,6 +904,7 @@ def list_motions(current_user: User = Depends(require_role("staff")), db: Sessio
             "created_at": m.created_at.isoformat() if m.created_at else None,
             # 计时器服务端状态
             "timer_running": bool(m.timer_running),
+            "current_speaker_id": m.current_speaker_id,
             "timer_unit_remaining": m.timer_unit_remaining,
             "timer_total_remaining": m.timer_total_remaining,
             "timer_elapsed": m.timer_elapsed,
@@ -841,6 +922,9 @@ async def create_motion(
     db: Session = Depends(get_db)
 ):
     committee_id = get_staff_committee(current_user)
+    db.execute(text("BEGIN IMMEDIATE"))
+    if data.proposer_delegation_id or data.proposer_delegate_id:
+        _check_speaker(db, committee_id, data.proposer_delegation_id, data.proposer_delegate_id)
     # 自动结束上一动议
     prev_motions = db.query(Motion).filter(
         Motion.committee_id == committee_id,
@@ -848,8 +932,7 @@ async def create_motion(
     ).all()
     for prev in prev_motions:
         prev.status = "ended"
-    if prev_motions:
-        db.commit()
+        prev.timer_running = 0
 
     motion = Motion(
         committee_id=committee_id,
@@ -867,8 +950,7 @@ async def create_motion(
         timer_running=0,
     )
     db.add(motion)
-    db.commit()
-    db.refresh(motion)
+    db.flush()
 
     # 自动将提出者加入发言名单
     if data.proposer_delegation_id:
@@ -883,7 +965,9 @@ async def create_motion(
             has_spoken=0
         )
         db.add(speaker)
-        db.commit()
+        db.flush()
+        motion.current_speaker_id = speaker.id
+    db.commit()
 
     # WebSocket 广播：旧动议结束 + 新动议创建
     try:
@@ -935,7 +1019,11 @@ async def update_motion_status(
     ).first()
     if not motion:
         raise HTTPException(status_code=404, detail="动议不存在")
+    if status not in ("active", "ended", "pending") or motion.status == "archived":
+        raise HTTPException(409, "不可切换到此状态")
     motion.status = status
+    if status != "active":
+        motion.timer_running = 0
     db.commit()
 
     # WebSocket 广播
@@ -954,7 +1042,7 @@ async def update_motion_status(
 
 
 @router.delete("/motions/{motion_id}")
-def delete_motion(
+async def delete_motion(
     motion_id: int,
     current_user: User = Depends(require_role("staff")),
     db: Session = Depends(get_db)
@@ -966,12 +1054,23 @@ def delete_motion(
     ).first()
     if not motion:
         raise HTTPException(status_code=404, detail="动议不存在")
-    db.delete(motion)
+    # Keep references and note snapshots for history after removing the motion from the UI.
+    motion.status = "archived"
+    motion.timer_running = 0
     db.commit()
+    from services.websocket_manager import ws_manager
+    await ws_manager.broadcast_committee(committee_id, {"type": "motion_changed", "motion_id": motion_id})
     return {"message": "删除成功"}
 
 
 # ==================== 发言名单 ====================
+
+def _motion(db, user, motion_id):
+    motion = db.query(Motion).filter_by(id=motion_id, committee_id=get_staff_committee(user)).first()
+    if not motion or motion.status == "archived":
+        raise HTTPException(404, "动议不存在")
+    return motion
+
 
 class SpeakerAdd(BaseModel):
     delegation_id: int
@@ -985,14 +1084,17 @@ def get_speakers(
     db: Session = Depends(get_db)
 ):
     """获取发言名单"""
-    speakers = db.query(SpeakerEntry).filter(
-        SpeakerEntry.motion_id == motion_id
-    ).order_by(SpeakerEntry.order).all()
+    motion = _motion(db, current_user, motion_id)
+    speakers = db.query(SpeakerEntry).options(
+        joinedload(SpeakerEntry.delegation), joinedload(SpeakerEntry.delegate)
+    ).filter_by(motion_id=motion_id).order_by(
+        SpeakerEntry.order, SpeakerEntry.id).all()
+    speakers.sort(key=lambda row: row.id != motion.current_speaker_id)
 
     result = []
     for s in speakers:
-        delegation = db.query(Delegation).filter(Delegation.id == s.delegation_id).first()
-        delegate = db.query(User).filter(User.id == s.delegate_id).first() if s.delegate_id else None
+        delegation = s.delegation
+        delegate = s.delegate
         result.append({
             "id": s.id,
             "delegation_id": s.delegation_id,
@@ -1002,6 +1104,8 @@ def get_speakers(
             "delegate_seat": delegate.seat if delegate else None,
             "order": s.order,
             "has_spoken": s.has_spoken,
+            "is_current": s.id == motion.current_speaker_id,
+            "content": s.content,
             "created_at": s.created_at.isoformat() if s.created_at else None,
             "duration": s.duration
         })
@@ -1016,19 +1120,17 @@ async def add_speaker(
     db: Session = Depends(get_db)
 ):
     """添加发言者到发言名单"""
+    db.execute(text("BEGIN IMMEDIATE"))
     committee_id = get_staff_committee(current_user)
     motion = db.query(Motion).filter(
         Motion.id == motion_id,
         Motion.committee_id == committee_id
     ).first()
-    if not motion:
-        raise HTTPException(status_code=404, detail="动议不存在")
+    if not motion or motion.status != "active":
+        raise HTTPException(409, "动议不在进行中")
 
-    # 获取当前最大排序
-    max_order = db.query(SpeakerEntry).filter(
-        SpeakerEntry.motion_id == motion_id
-    ).count()
-
+    _check_speaker(db, committee_id, data.delegation_id, data.delegate_id)
+    max_order = db.query(func.max(SpeakerEntry.order)).filter_by(motion_id=motion_id).scalar() or 0
     speaker = SpeakerEntry(
         motion_id=motion_id,
         delegation_id=data.delegation_id,
@@ -1062,12 +1164,16 @@ async def remove_speaker(
     db: Session = Depends(get_db)
 ):
     """从发言名单中移除"""
+    db.execute(text("BEGIN IMMEDIATE"))
+    motion = _motion(db, current_user, motion_id)
     speaker = db.query(SpeakerEntry).filter(
         SpeakerEntry.id == speaker_id,
         SpeakerEntry.motion_id == motion_id
     ).first()
     if not speaker:
         raise HTTPException(status_code=404, detail="发言者不存在")
+    if motion.current_speaker_id == speaker_id:
+        _reset_speaker_clock(motion, None)
     db.delete(speaker)
     db.commit()
 
@@ -1087,6 +1193,19 @@ async def remove_speaker(
 
 
 # 发言名单重排序
+def _reorder(db, query, ids):
+    db.execute(text("BEGIN IMMEDIATE"))
+    rows = {s.id: s for s in query}
+    if not isinstance(ids, list) or not all(type(i) is int for i in ids) or len(ids) != len(rows) or set(ids) != set(rows):
+        raise HTTPException(409, "名单已变化，请刷新")
+    # Two passes avoid transient collisions when swapping unique positions.
+    for i, sid in enumerate(ids, 1):
+        rows[sid].order = -i
+    db.flush()
+    for i, sid in enumerate(ids, 1):
+        rows[sid].order = i
+
+
 @router.put("/motions/{motion_id}/speakers/reorder")
 async def reorder_speakers(
     motion_id: int,
@@ -1104,11 +1223,7 @@ async def reorder_speakers(
     if not motion:
         raise HTTPException(status_code=404, detail="动议不存在")
 
-    for idx, sid in enumerate(speaker_ids):
-        db.query(SpeakerEntry).filter(
-            SpeakerEntry.id == sid,
-            SpeakerEntry.motion_id == motion_id
-        ).update({"order": idx + 1})
+    _reorder(db, db.query(SpeakerEntry).filter_by(motion_id=motion_id), speaker_ids)
     db.commit()
 
     try:
@@ -1136,55 +1251,70 @@ def get_timer_state(
         Motion.id == motion_id,
         Motion.committee_id == committee_id
     ).first()
-    if not motion:
+    if not motion or motion.status == "archived":
         raise HTTPException(status_code=404, detail="动议不存在")
-    return {
-        "running": bool(motion.timer_running),
-        "unit_remaining": motion.timer_unit_remaining,
-        "total_remaining": motion.timer_total_remaining,
-        "elapsed": motion.timer_elapsed,
-        "updated_at": motion.timer_updated_at.isoformat() if motion.timer_updated_at else None,
-        "unit_duration": motion.unit_duration,
-        "total_duration": motion.total_duration,
-    }
+    return _timer_state(motion)
+
+
+def _timer_state(motion):
+    unit = motion.timer_unit_remaining or 0
+    total = motion.timer_total_remaining or 0
+    elapsed = motion.timer_elapsed or 0
+    running = bool(motion.timer_running)
+    if running and motion.timer_updated_at:
+        delta = max(0, int((datetime.now(timezone.utc) - motion.timer_updated_at).total_seconds()))
+        limits = []
+        if motion.total_duration:
+            limits.append(total)
+        if motion.unit_duration and motion.current_speaker_id:
+            limits.append(unit)
+        if limits and delta >= min(limits):
+            delta = min(limits)
+            running = False
+        unit, total = max(0, unit - delta), max(0, total - delta)
+        elapsed += delta
+    return dict(running=running, unit_remaining=unit, total_remaining=total, elapsed=elapsed,
+                version=motion.timer_version, unit_duration=motion.unit_duration,
+                total_duration=motion.total_duration, updated_at=motion.timer_updated_at.isoformat() if motion.timer_updated_at else None)
+
+
+def _reset_speaker_clock(motion, speaker_id):
+    motion.timer_total_remaining = _timer_state(motion)["total_remaining"]
+    motion.current_speaker_id = speaker_id
+    motion.timer_version += 1
+    motion.timer_running = 0
+    motion.timer_unit_remaining = motion.unit_duration or 0
+    motion.timer_elapsed = 0
+    motion.timer_updated_at = datetime.now(timezone.utc)
 
 
 @router.put("/motions/{motion_id}/timer-sync")
-async def sync_timer(
-    motion_id: int,
-    data: dict,
-    current_user: User = Depends(require_role("staff")),
-    db: Session = Depends(get_db)
-):
-    """接收、持久化并广播计时器同步状态（服务端作为基准时钟）"""
-    committee_id = get_staff_committee(current_user)
-    motion = db.query(Motion).filter(
-        Motion.id == motion_id,
-        Motion.committee_id == committee_id
-    ).first()
-    if motion:
-        motion.timer_running = 1 if data.get("running", False) else 0
-        motion.timer_unit_remaining = data.get("unit_remaining", 0)
-        motion.timer_total_remaining = data.get("total_remaining", 0)
-        motion.timer_elapsed = data.get("elapsed", 0)
-        motion.timer_updated_at = datetime.now(timezone.utc)
-        db.commit()
-    try:
-        from services.websocket_manager import ws_manager
-        await ws_manager.broadcast_committee(committee_id, {
-            "type": "timer_sync",
-            "motion_id": motion_id,
-            "timer": {
-                "running": data.get("running", False),
-                "unit_remaining": data.get("unit_remaining", 0),
-                "total_remaining": data.get("total_remaining", 0),
-                "elapsed": data.get("elapsed", 0),
-                "sync_at": data.get("sync_at", "")
-            }
-        })
-    except Exception:
-        pass
-    return {"message": "synced"}
+async def sync_timer(motion_id: int, data: dict, current_user: User = Depends(require_role("staff")),
+                     db: Session = Depends(get_db)):
+    motion = _motion(db, current_user, motion_id)
+    if motion.status != "active":
+        raise HTTPException(409, "动议已结束")
+    if type(data.get("version")) is not int or type(data.get("running")) is not bool:
+        raise HTTPException(422, "需要当前计时版本和运行状态")
+    values = {}
+    for key in ("unit_remaining", "total_remaining", "elapsed"):
+        value = data.get(key)
+        if type(value) is not int or value < 0:
+            raise HTTPException(422, "时间必须是非负整数")
+        values["timer_" + key] = value
+    version = data["version"]
+    values.update(timer_running=int(bool(data.get("running"))),
+                  timer_updated_at=datetime.now(timezone.utc), timer_version=Motion.timer_version + 1)
+    changed = db.query(Motion).filter_by(id=motion_id, timer_version=version, status="active").update(
+        values, synchronize_session=False)
+    if not changed:
+        raise HTTPException(409, "计时器已由其他终端更新")
+    db.commit()
+    timer = _timer_state(motion)
+    from services.websocket_manager import ws_manager
+    await ws_manager.broadcast_committee(motion.committee_id, {
+        "type": "timer_sync", "motion_id": motion_id, "timer": timer})
+    return {"message": "synced", "version": version + 1}
 
 
 @router.put("/motions/{motion_id}/speakers/{speaker_id}/start")
@@ -1195,13 +1325,18 @@ async def start_speaking(
     db: Session = Depends(get_db)
 ):
     """开始发言"""
+    db.execute(text("BEGIN IMMEDIATE"))
+    motion = _motion(db, current_user, motion_id)
     speaker = db.query(SpeakerEntry).filter(
         SpeakerEntry.id == speaker_id,
         SpeakerEntry.motion_id == motion_id
     ).first()
     if not speaker:
         raise HTTPException(status_code=404, detail="发言者不存在")
-    speaker.has_spoken = 0  # 标记为正在发言
+    if motion.status != "active" or speaker.has_spoken:
+        raise HTTPException(409, "动议或发言已经结束，请新增发言条目")
+    _reset_speaker_clock(motion, speaker.id)
+    timer = _timer_state(motion)
     db.commit()
 
     # WebSocket 广播：发言者变更
@@ -1211,12 +1346,12 @@ async def start_speaking(
         await ws_manager.broadcast_committee(committee_id, {
             "type": "speakers_updated",
             "motion_id": motion_id,
-            "action": "started"
+            "action": "started", "timer": timer
         })
     except Exception:
         pass
 
-    return {"message": "已开始"}
+    return {"message": "已开始", "timer": timer}
 
 
 @router.put("/motions/{motion_id}/speakers/{speaker_id}/end")
@@ -1228,25 +1363,26 @@ async def end_speaking(
     db: Session = Depends(get_db)
 ):
     """结束发言"""
+    db.execute(text("BEGIN IMMEDIATE"))
+    motion = _motion(db, current_user, motion_id)
     speaker = db.query(SpeakerEntry).filter(
         SpeakerEntry.id == speaker_id,
         SpeakerEntry.motion_id == motion_id
     ).first()
     if not speaker:
         raise HTTPException(status_code=404, detail="发言者不存在")
-    speaker.has_spoken = 1
-    speaker.duration = duration
-    db.commit()
-
-    # 记录发言
-    committee_id = get_staff_committee(current_user)
-    record = SpeechRecord(
-        delegation_id=speaker.delegation_id,
-        committee_id=committee_id,
-        motion_id=motion_id,
-        duration=duration
-    )
-    db.add(record)
+    if duration < 0:
+        raise HTTPException(422, "时长不能为负")
+    changed = db.query(SpeakerEntry).filter_by(id=speaker.id, has_spoken=0).update(
+        {"has_spoken": 1, "duration": duration}, synchronize_session=False)
+    if not changed:
+        return {"message": "已结束"}
+    committee_id = motion.committee_id
+    if motion.current_speaker_id == speaker.id:
+        _reset_speaker_clock(motion, None)
+    db.add(SpeechRecord(delegation_id=speaker.delegation_id, delegate_id=speaker.delegate_id,
+                        speaker_id=speaker.id, content=speaker.content, committee_id=committee_id,
+                        motion_id=motion_id, duration=duration))
     db.commit()
 
     # WebSocket 广播：发言结束
@@ -1276,12 +1412,16 @@ def update_speaker_content(
     db: Session = Depends(get_db)
 ):
     """更新发言内容"""
+    db.execute(text("BEGIN IMMEDIATE"))
+    _motion(db, current_user, motion_id)
     speaker = db.query(SpeakerEntry).filter(
         SpeakerEntry.id == speaker_id,
         SpeakerEntry.motion_id == motion_id
     ).first()
     if not speaker:
         raise HTTPException(status_code=404, detail="发言者不存在")
+    if speaker.has_spoken:
+        raise HTTPException(409, "发言已结束，不能覆盖历史笔记")
     speaker.content = data.content
     db.commit()
     return {"message": "更新成功"}
@@ -1295,6 +1435,7 @@ def get_speaker_detail(
     db: Session = Depends(get_db)
 ):
     """获取发言者详情（包括发言内容）"""
+    _motion(db, current_user, motion_id)
     speaker = db.query(SpeakerEntry).filter(
         SpeakerEntry.id == speaker_id,
         SpeakerEntry.motion_id == motion_id
@@ -1328,9 +1469,9 @@ class MainSpeakerAdd(BaseModel):
     delegate_id: Optional[int] = None
 
 
-def _main_speaker_dict(db: Session, s: MainSpeaker) -> dict:
-    delegation = db.query(Delegation).filter(Delegation.id == s.delegation_id).first()
-    delegate = db.query(User).filter(User.id == s.delegate_id).first() if s.delegate_id else None
+def _main_speaker_dict(s: MainSpeaker) -> dict:
+    delegation = s.delegation
+    delegate = s.delegate
     return {
         "id": s.id,
         "committee_id": s.committee_id,
@@ -1344,6 +1485,7 @@ def _main_speaker_dict(db: Session, s: MainSpeaker) -> dict:
         "has_spoken": 0,
         "duration": 0,
         "is_main": True,
+        "content": s.content,
         "created_at": s.created_at.isoformat() if s.created_at else None,
     }
 
@@ -1375,10 +1517,10 @@ def list_main_speakers(
 ):
     """获取主发言名单"""
     committee_id = get_staff_committee(current_user)
-    rows = db.query(MainSpeaker).filter(
+    rows = db.query(MainSpeaker).options(joinedload(MainSpeaker.delegation), joinedload(MainSpeaker.delegate)).filter(
         MainSpeaker.committee_id == committee_id
-    ).order_by(MainSpeaker.order).all()
-    return [_main_speaker_dict(db, s) for s in rows]
+    ).order_by(MainSpeaker.order, MainSpeaker.id).all()
+    return [_main_speaker_dict(s) for s in rows]
 
 
 @router.post("/main-speakers")
@@ -1387,18 +1529,13 @@ async def add_main_speaker(
     current_user: User = Depends(require_feature("main_speakers", "staff")),
     db: Session = Depends(get_db)
 ):
-    """添加发言者到主发言名单（与动议发言名单同样的增删逻辑）"""
+    """添加发言者到主发言名单"""
+    db.execute(text("BEGIN IMMEDIATE"))
     committee_id = get_staff_committee(current_user)
     _ensure_no_active_motion(db, committee_id)
 
-    delegation = db.query(Delegation).filter(
-        Delegation.id == data.delegation_id,
-        Delegation.committee_id == committee_id
-    ).first()
-    if not delegation:
-        raise HTTPException(status_code=404, detail="代表团不存在")
-
-    max_order = db.query(MainSpeaker).filter(MainSpeaker.committee_id == committee_id).count()
+    _check_speaker(db, committee_id, data.delegation_id, data.delegate_id)
+    max_order = db.query(func.max(MainSpeaker.order)).filter_by(committee_id=committee_id).scalar() or 0
     entry = MainSpeaker(
         committee_id=committee_id,
         delegation_id=data.delegation_id,
@@ -1409,7 +1546,7 @@ async def add_main_speaker(
     db.commit()
     db.refresh(entry)
     await _broadcast_main_speakers(committee_id, "created")
-    return _main_speaker_dict(db, entry)
+    return _main_speaker_dict(entry)
 
 
 @router.delete("/main-speakers/{speaker_id}")
@@ -1444,14 +1581,22 @@ async def reorder_main_speakers(
     committee_id = get_staff_committee(current_user)
     _ensure_no_active_motion(db, committee_id)
 
-    for idx, sid in enumerate(data.get("speaker_ids", [])):
-        db.query(MainSpeaker).filter(
-            MainSpeaker.id == sid,
-            MainSpeaker.committee_id == committee_id
-        ).update({"order": idx + 1})
+    _reorder(db, db.query(MainSpeaker).filter_by(committee_id=committee_id), data.get("speaker_ids", []))
     db.commit()
     await _broadcast_main_speakers(committee_id, "reordered")
     return {"message": "排序成功"}
+
+
+@router.put("/main-speakers/{speaker_id}/content")
+def save_main_notes(speaker_id: int, data: SpeakerContentUpdate,
+                    current_user: User = Depends(require_feature("main_speakers", "staff")),
+                    db: Session = Depends(get_db)):
+    row = db.query(MainSpeaker).filter_by(id=speaker_id, committee_id=get_staff_committee(current_user)).first()
+    if not row:
+        raise HTTPException(404, "发言人不存在")
+    row.content = data.content
+    db.commit()
+    return {"message": "已保存"}
 
 
 class MainUnitDuration(BaseModel):
@@ -1509,7 +1654,6 @@ def list_updates(
     db: Session = Depends(get_db)
 ):
     """获取局势更新列表，支持关键字搜索（包括附件内容）"""
-    from utils.file_parser import extract_text_from_file
     
     committee_id = get_staff_committee(current_user)
     updates = db.query(Update).filter(Update.committee_id == committee_id).order_by(Update.created_at.desc()).all()
@@ -1582,6 +1726,8 @@ async def delete_update(
     ).first()
     if not update:
         raise HTTPException(status_code=404, detail="更新不存在")
+    if update.type == "file":
+        raise HTTPException(409, "请从文件管理撤回文件")
     db.delete(update)
     db.commit()
 
@@ -1649,11 +1795,11 @@ def list_documents(
     db: Session = Depends(get_db)
 ):
     """获取文件列表，支持关键字搜索（包括 docx 附件内容）"""
-    from utils.file_parser import extract_text_from_file
     
     committee_id = get_staff_committee(current_user)
     docs = db.query(Document).filter(Document.committee_id == committee_id).order_by(Document.created_at.desc()).all()
     
+    groups = {g.id: g for g in db.query(Delegation).filter(Delegation.committee_id == committee_id)}
     result = []
     for d in docs:
         # 如果有关键字，先检查是否匹配
@@ -1671,13 +1817,13 @@ def list_documents(
             if not (title_match or content_match or file_content_match):
                 continue
         
-        delegation = db.query(Delegation).filter(Delegation.id == d.delegation_id).first()
+        delegation = groups.get(d.delegation_id)
         # 解析联署状态
         endorsements_info = []
         endorsement_data = d.endorsement_data or {}
         if d.endorsing_delegations:
             for ed_id in (d.endorsing_delegations or []):
-                del_obj = db.query(Delegation).filter(Delegation.id == int(ed_id)).first()
+                del_obj = groups.get(int(ed_id))
                 edata = endorsement_data.get(str(ed_id), {})
                 endorsements_info.append({
                     "delegation_id": int(ed_id),
@@ -1688,7 +1834,7 @@ def list_documents(
                 })
         result.append({
             "id": d.id,
-            "type": "document",
+            "type": "document", "revision": d.revision,
             "committee_id": d.committee_id,
             "delegation_id": d.delegation_id,
             "delegation_name": delegation.name if delegation else "未知",
@@ -1717,13 +1863,14 @@ class DocumentUpdate(BaseModel):
 
 
 @router.put("/documents/{doc_id}")
-def update_document(
+async def update_document(
     doc_id: int,
     data: DocumentUpdate,
     current_user: User = Depends(require_role("staff")),
     db: Session = Depends(get_db)
 ):
     """编辑文件"""
+    db.execute(text("BEGIN IMMEDIATE"))
     committee_id = get_staff_committee(current_user)
     doc = db.query(Document).filter(
         Document.id == doc_id,
@@ -1731,13 +1878,26 @@ def update_document(
     ).first()
     if not doc:
         raise HTTPException(status_code=404, detail="文件不存在")
-    if data.title is not None:
-        doc.title = data.title
-    if data.content is not None:
-        doc.content = data.content
-    if data.doc_type is not None:
-        doc.doc_type = data.doc_type
-    db.commit()
+    fields = ("title", "content", "doc_type")
+    changes = {key: getattr(data, key) for key in fields if getattr(data, key) is not None
+               and getattr(doc, key) != getattr(data, key)}
+    if changes:
+        if doc.published or "doc_type" in changes:
+            raise HTTPException(409, "已发布文件或文件类型变更请重新提交")
+        doc.previous_versions = [*(doc.previous_versions or []), {
+            **{key: getattr(doc, key) for key in fields},
+            "revision": doc.revision, "endorsement_data": doc.endorsement_data,
+        }]
+        for key, value in changes.items():
+            setattr(doc, key, value)
+        doc.revision += 1
+        doc.endorsement_data = {
+            str(did): {"status": "pending", "note": "", "updated_at": datetime.now(timezone.utc).isoformat()}
+            for did in (doc.endorsing_delegations or [])
+        }
+        db.commit()
+        from services.websocket_manager import ws_manager
+        await ws_manager.broadcast_committee(committee_id, {"type": "documents_changed"})
     return {"message": "更新成功"}
 
 
@@ -1748,6 +1908,7 @@ async def recall_document(
     db: Session = Depends(get_db)
 ):
     """撤回文件（不删除，仅让代表不可见）"""
+    db.execute(text("BEGIN IMMEDIATE"))
     committee_id = get_staff_committee(current_user)
     doc = db.query(Document).filter(
         Document.id == doc_id,
@@ -1756,6 +1917,8 @@ async def recall_document(
     if not doc:
         raise HTTPException(status_code=404, detail="文件不存在")
     doc.recalled = True
+    db.query(Update).filter(Update.committee_id == committee_id,
+                            Update.source_document_id == doc.id).update({Update.withdrawn: 1})
     db.commit()
 
     # WS 广播：文件撤回
@@ -1781,6 +1944,7 @@ async def restore_document(
     db: Session = Depends(get_db)
 ):
     """恢复撤回的文件"""
+    db.execute(text("BEGIN IMMEDIATE"))
     committee_id = get_staff_committee(current_user)
     doc = db.query(Document).filter(
         Document.id == doc_id,
@@ -1789,6 +1953,8 @@ async def restore_document(
     if not doc:
         raise HTTPException(status_code=404, detail="文件不存在")
     doc.recalled = False
+    db.query(Update).filter(Update.committee_id == committee_id,
+                            Update.source_document_id == doc.id).update({Update.withdrawn: 0})
     db.commit()
 
     # WS 广播：文件恢复
@@ -1864,6 +2030,7 @@ async def publish_document_to_updates(
     db: Session = Depends(get_db)
 ):
     """将文件发布到会议文件（仅当前所属会场）"""
+    db.execute(text("BEGIN IMMEDIATE"))
     committee_id = get_staff_committee(current_user)
     doc = db.query(Document).filter(
         Document.id == doc_id,
@@ -1872,6 +2039,8 @@ async def publish_document_to_updates(
     if not doc:
         raise HTTPException(status_code=404, detail="文件不存在")
 
+    if doc.recalled or doc.published:
+        raise HTTPException(409, "文件已撤回或已发布")
     # 该委员会的文件类型配置（用于校验与显示名）
     committee = db.query(Committee).filter(Committee.id == doc.committee_id).first()
     type_cfg = find_document_type(committee, doc.doc_type) or {}
@@ -1908,6 +2077,7 @@ async def publish_document_to_updates(
         title=title,
         content=content,
         type="file",
+        source_document_id=doc.id,
         file_path=doc.file_path,
         visibility=data.visibility
     )
@@ -1932,71 +2102,54 @@ async def publish_document_to_updates(
 # ==================== 发言记录 ====================
 
 @router.get("/records")
-def list_records(current_user: User = Depends(require_role("staff")), db: Session = Depends(get_db)):
+def list_records(current_user: User = Depends(require_role("staff")), db: Session = Depends(get_db),
+                 before_id: Optional[int] = Query(None, ge=1), limit: Optional[int] = Query(None, ge=1, le=200)):
     committee_id = get_staff_committee(current_user)
-    records = db.query(SpeechRecord).filter(
-        SpeechRecord.committee_id == committee_id
-    ).order_by(SpeechRecord.created_at.desc()).all()
-
-    result = []
-    for r in records:
-        delegation = db.query(Delegation).filter(Delegation.id == r.delegation_id).first()
-        # 查找对应的发言内容
-        speaker = db.query(SpeakerEntry).filter(
-            SpeakerEntry.motion_id == r.motion_id,
-            SpeakerEntry.delegation_id == r.delegation_id
-        ).first() if r.motion_id else None
-        result.append({
-            "id": r.id,
-            "delegation_id": r.delegation_id,
-            "delegation_name": delegation.name if delegation else "未知",
-            "duration": r.duration,
-            "content": speaker.content if speaker else None,
-            "created_at": r.created_at.isoformat()
-        })
-    return result
+    rows = db.query(SpeechRecord, Delegation.name).outerjoin(
+        Delegation, Delegation.id == SpeechRecord.delegation_id).filter(
+        SpeechRecord.committee_id == committee_id).order_by(SpeechRecord.id.desc())
+    if before_id is not None:
+        rows = rows.filter(SpeechRecord.id < before_id)
+    if limit is not None:
+        rows = rows.limit(limit)
+    return [dict(id=r.id, delegation_id=r.delegation_id, delegation_name=name or "未知",
+                 legacy_unmatched=r.speaker_id is None,
+                 duration=r.duration, speaker_id=r.speaker_id, delegate_id=r.delegate_id,
+                 content=r.content, created_at=r.created_at.isoformat()) for r, name in rows]
 
 
 @router.get("/records/stats")
 def get_record_stats(current_user: User = Depends(require_role("staff")), db: Session = Depends(get_db)):
-    """获取发言统计"""
-    committee_id = get_staff_committee(current_user)
-    records = db.query(SpeechRecord).filter(
-        SpeechRecord.committee_id == committee_id
-    ).all()
-
-    stats = {}
-    for r in records:
-        if r.delegation_id not in stats:
-            delegation = db.query(Delegation).filter(Delegation.id == r.delegation_id).first()
-            stats[r.delegation_id] = {
-                "delegation_id": r.delegation_id,
-                "delegation_name": delegation.name if delegation else "未知",
-                "count": 0,
-                "total_duration": 0
-            }
-        stats[r.delegation_id]["count"] += 1
-        stats[r.delegation_id]["total_duration"] += r.duration
-
-    return sorted(stats.values(), key=lambda x: x["count"], reverse=True)
+    count = func.count(SpeechRecord.id)
+    rows = db.query(SpeechRecord.delegation_id, Delegation.name, count,
+                    func.sum(SpeechRecord.duration)).outerjoin(
+        Delegation, Delegation.id == SpeechRecord.delegation_id).filter(
+        SpeechRecord.committee_id == get_staff_committee(current_user)).group_by(
+        SpeechRecord.delegation_id, Delegation.name).order_by(count.desc()).all()
+    return [dict(delegation_id=did, delegation_name=name or "未知", count=n, total_duration=seconds)
+            for did, name, n, seconds in rows]
 
 
 # ==================== 存档/恢复 ====================
 
 import json
-import os
+from pathlib import Path
+from auto_save import atomic_write
 
-ARCHIVE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "archives")
+ARCHIVE_DIR = str(DATA_DIR / "archives")
 os.makedirs(ARCHIVE_DIR, exist_ok=True)
 
 
 @router.post("/archive")
 def archive_meeting(current_user: User = Depends(require_role("staff")), db: Session = Depends(get_db)):
     """存档当前会议状态"""
+    db.connection().exec_driver_sql("BEGIN")
     committee_id = get_staff_committee(current_user)
 
     data = {
+        "version": 2,
         "committee_id": committee_id,
+        "committee_created": db.get(Committee, committee_id).created_at.isoformat(),
         "delegations": [],
         "agenda": [],
         "motions": [],
@@ -2006,9 +2159,9 @@ def archive_meeting(current_user: User = Depends(require_role("staff")), db: Ses
     }
 
     # 代表团
-    delegations = db.query(Delegation).filter(Delegation.committee_id == committee_id).all()
+    delegations = db.query(Delegation).options(joinedload(Delegation.members)).filter_by(committee_id=committee_id).all()
     for d in delegations:
-        members = db.query(User).filter(User.delegation_id == d.id, User.role == "delegate").all()
+        members = [m for m in d.members if m.role == "delegate"]
         data["delegations"].append({
             "id": d.id, "name": d.name,
             "members": [{"id": m.id, "username": m.username, "is_leader": m.is_leader} for m in members]
@@ -2019,9 +2172,9 @@ def archive_meeting(current_user: User = Depends(require_role("staff")), db: Ses
     data["agenda"] = [{"id": a.id, "title": a.title, "level": a.level, "order": a.order, "is_active": a.is_active} for a in agenda]
 
     # 动议
-    motions = db.query(Motion).filter(Motion.committee_id == committee_id).all()
+    motions = db.query(Motion).options(joinedload(Motion.speakers)).filter_by(committee_id=committee_id).all()
     for m in motions:
-        speakers = db.query(SpeakerEntry).filter(SpeakerEntry.motion_id == m.id).all()
+        speakers = m.speakers
         data["motions"].append({
             "id": m.id, "type": m.type, "topic": m.topic,
             "unit_duration": m.unit_duration, "total_duration": m.total_duration,
@@ -2031,14 +2184,16 @@ def archive_meeting(current_user: User = Depends(require_role("staff")), db: Ses
 
     # 点名
     rollcall = db.query(RollCall).filter(RollCall.committee_id == committee_id).all()
-    data["rollcall"] = [{"delegation_id": r.delegation_id, "is_present": r.is_present} for r in rollcall]
-
-    # 保存文件
-    from datetime import datetime
-    filename = f"archive_{committee_id}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
-    filepath = os.path.join(ARCHIVE_DIR, filename)
-    with open(filepath, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+    data["rollcall"] = [
+        dict(delegation_id=r.delegation_id, delegate_id=r.delegate_id,
+             session_id=r.session_id, is_present=r.is_present) for r in rollcall
+    ]
+    for model, key in ((Directive, "directives"), (Update, "updates")):
+        data[key] = [dict(row) for row in db.execute(
+            model.__table__.select().where(model.committee_id == committee_id)).mappings()]
+    filename = f"archive_{committee_id}_{datetime.now():%Y%m%d_%H%M%S_%f}.json"
+    atomic_write(Path(ARCHIVE_DIR) / filename, json.dumps(
+        data, default=lambda dt: dt.isoformat(), ensure_ascii=False, indent=2).encode())
 
     return {"message": "存档成功", "filename": filename}
 
@@ -2055,14 +2210,15 @@ def list_archives(current_user: User = Depends(require_role("staff"))):
             files.append({
                 "filename": f,
                 "size": stat.st_size,
-                "created_at": datetime.fromtimestamp(stat.st_mtime).isoformat()
+                "created_at": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat()
             })
     return sorted(files, key=lambda x: x["created_at"], reverse=True)
 
 
 @router.post("/archives/{filename}/restore")
-def restore_archive(
+async def restore_archive(
     filename: str,
+    preview: bool = False,
     current_user: User = Depends(require_role("staff")),
     db: Session = Depends(get_db)
 ):
@@ -2073,39 +2229,86 @@ def restore_archive(
     if not os.path.exists(filepath):
         raise HTTPException(status_code=404, detail="存档不存在")
 
-    with open(filepath, "r", encoding="utf-8") as f:
-        data = json.load(f)
-
-    if data.get("committee_id") != committee_id:
-        raise HTTPException(status_code=403, detail="该存档不属于当前委员会")
-
-    # 恢复点名状态
-    db.query(RollCall).filter(RollCall.committee_id == committee_id).delete()
-    for rc in data.get("rollcall", []):
-        db.add(RollCall(committee_id=committee_id, delegation_id=rc["delegation_id"], is_present=rc["is_present"]))
-
+    try:
+        data = json.loads(Path(filepath).read_bytes())
+    except (ValueError, OSError):
+        raise HTTPException(422, "无法读取存档，点名未修改")
+    if not isinstance(data, dict) or data.get("committee_id") != committee_id:
+        raise HTTPException(403, "该存档不属于当前委员会")
+    if data.get("version") != 2 or data.get("committee_created") != db.get(Committee, committee_id).created_at.isoformat():
+        raise HTTPException(409, "旧版或其他会场存档不能覆盖当前点名")
+    db.execute(text("BEGIN IMMEDIATE"))
+    rows = data.get("rollcall")
+    if not isinstance(rows, list):
+        raise HTTPException(422, "缺少点名记录")
+    roster = dict(db.query(User.id, User.delegation_id).join(
+        Delegation, Delegation.id == User.delegation_id).filter(
+        Delegation.committee_id == committee_id, User.role == "delegate").all())
+    archived_roster = {(u["id"], g["id"], u["username"]) for g in data.get("delegations", [])
+                       for u in g.get("members", [])}
+    active_roster = {(u.id, u.delegation_id, u.username) for u in db.query(User).filter(User.id.in_(roster.keys()))}
+    if archived_roster != active_roster:
+        raise HTTPException(409, "代表名单已变化，不能覆盖点名")
+    seen = set()
+    for row in rows:
+        if (not isinstance(row, dict) or type(row.get("delegate_id")) is not int
+                or row["delegate_id"] not in roster or row["delegate_id"] in seen
+                or roster[row["delegate_id"]] != row.get("delegation_id")
+                or type(row.get("session_id")) is not int or type(row.get("is_present")) is not bool):
+            raise HTTPException(409, "点名记录重复、缺失或代表归属已变化，未覆盖")
+        seen.add(row["delegate_id"])
+    current = db.query(RollCall).filter(RollCall.committee_id == committee_id)
+    if preview:
+        return {"before": current.filter(RollCall.is_present.is_(True)).count(),
+                "after": sum(row["is_present"] for row in rows), "total": len(roster)}
+    current.delete()
+    for row in rows:
+        db.add(RollCall(committee_id=committee_id, delegate_id=row["delegate_id"],
+                        delegation_id=row["delegation_id"], session_id=row["session_id"],
+                        is_present=row["is_present"]))
     db.commit()
+    from services.websocket_manager import ws_manager
+    await ws_manager.broadcast_committee(committee_id, {"type": "rollcall_updated", "scope": "all"})
     return {"message": "恢复成功"}
 
 
 # ==================== 主席团发布的文件 ====================
 
+@router.put("/staff-files/{file_id}/status")
+async def set_file_status(file_id: int, withdrawn: bool, current_user: User = Depends(require_role("staff")),
+                          db: Session = Depends(get_db)):
+    from services.websocket_manager import ws_manager
+    cid = get_staff_committee(current_user)
+    row = db.query(Update).filter_by(id=file_id, committee_id=cid, type="file", source_document_id=None).first()
+    if not row:
+        raise HTTPException(404, "发布记录不存在")
+    row.withdrawn = int(withdrawn)
+    db.commit()
+    await ws_manager.broadcast_committee(cid, {"type": "updates_changed"})
+    return {"withdrawn": withdrawn}
+
+
 @router.get("/staff-files")
-def list_staff_files(current_user: User = Depends(require_role("staff")), db: Session = Depends(get_db)):
+def list_staff_files(keyword: str = "", current_user: User = Depends(require_role("staff")), db: Session = Depends(get_db)):
     """获取主席团发布的文件（Updates with type=file）"""
     committee_id = get_staff_committee(current_user)
     
     staff_files = db.query(Update).filter(
         Update.committee_id == committee_id,
-        Update.type == "file"
+        Update.type == "file", Update.source_document_id.is_(None)
     ).order_by(Update.created_at.desc()).all()
     
     result = []
+    senders = {u.id: u for u in db.query(User).filter(User.id.in_({f.sender_id for f in staff_files}))}
     for f in staff_files:
-        sender = db.query(User).filter(User.id == f.sender_id).first()
+        if keyword and keyword.lower() not in (f.title + (f.content or "")).lower():
+            if not f.file_path or keyword.lower() not in extract_text_from_file(f.file_path).lower():
+                continue
+        sender = senders.get(f.sender_id)
         result.append({
             "id": f.id,
-            "type": "staff_file",
+            "type": "staff_file", "recalled": bool(f.withdrawn), "published": True,
+            "delegation_name": "主席团或旧版发布", "doc_type": "会议文件",
             "drafter": sender.username if sender else "未知",
             "title": f.title,
             "content": f.content,
@@ -2117,7 +2320,7 @@ def list_staff_files(current_user: User = Depends(require_role("staff")), db: Se
 
 # ==================== 文件上传/下载 ====================
 
-UPLOAD_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "uploads")
+UPLOAD_DIR = str(DATA_DIR / "uploads")
 
 
 @router.post("/upload-file")
@@ -2126,9 +2329,10 @@ async def upload_file(
     current_user: User = Depends(require_role("staff")),
     db: Session = Depends(get_db)
 ):
-    """主席团上传文件"""
+    """独立上传只进入会场暂存区，不进入发布目录或自动快照。"""
     from utils.security import save_upload_safely
-    filename = await save_upload_safely(file, UPLOAD_DIR, uuid.uuid4().hex)
+    staging = DATA_DIR / "staging" / str(get_staff_committee(current_user))
+    filename = await save_upload_safely(file, str(staging), uuid.uuid4().hex)
     return {"filename": filename, "original_name": file.filename}
 
 
@@ -2199,10 +2403,15 @@ def download_file(
         raise HTTPException(status_code=403, detail="权限不足")
 
     filepath = safe_join(UPLOAD_DIR, filename)
+    if not os.path.exists(filepath) and user.role == "staff":
+        folder = DATA_DIR / "staging" / str(get_staff_committee(user))
+        staged = safe_join(str(folder), filename)
+        if os.path.isfile(staged):
+            return FileResponse(staged, filename=original_display_name(filename))
     if not os.path.exists(filepath):
         raise HTTPException(status_code=404, detail="文件不存在")
 
-    # 归属校验：学团只能下载本委员会相关文件；未入库的临时上传放行（UUID 不可猜测）
+    # 归属校验：学团只能下载本委员会相关文件
     if user.role == "staff":
         from models.document import Document
         from models.update import Update
@@ -2210,6 +2419,8 @@ def download_file(
         staff_committee_ids = get_staff_committee_list(user)
         owned = db.query(Document).filter(Document.file_path == filename).all()
         owned += db.query(Update).filter(Update.file_path == filename).all()
+        if not owned:
+            raise HTTPException(403, "文件未关联会场")
         if owned:
             allowed = any(
                 (getattr(item, "committee_id", None) in staff_committee_ids)
@@ -2233,7 +2444,7 @@ class TimelineUpdate(BaseModel):
 
 @router.get("/timeline")
 def get_timeline(
-    current_user: User = Depends(require_role("staff")),
+    current_user: User = Depends(require_feature("timeline", "staff")),
     db: Session = Depends(get_db)
 ):
     """获取当前委员会的时间线设置"""
@@ -2250,7 +2461,7 @@ def get_timeline(
         }
     
     # 计算当前会议日期
-    now = datetime.utcnow()
+    now = datetime.now(timezone.utc)
     elapsed_hours = (now - timeline.last_updated).total_seconds() / 3600
     elapsed_days = elapsed_hours * timeline.hours_per_day
     current_date = timeline.conference_date + timedelta(days=elapsed_days)
@@ -2259,6 +2470,7 @@ def get_timeline(
         "conference_date": timeline.conference_date.isoformat(),
         "days_per_hour": timeline.hours_per_day,
         "current_date": current_date.isoformat(),
+        "server_time": datetime.now(timezone.utc).isoformat(),
         "last_updated": timeline.last_updated.isoformat()
     }
 
@@ -2266,7 +2478,7 @@ def get_timeline(
 @router.put("/timeline")
 async def update_timeline(
     data: TimelineUpdate,
-    current_user: User = Depends(require_role("staff")),
+    current_user: User = Depends(require_feature("timeline", "staff")),
     db: Session = Depends(get_db)
 ):
     """更新时间线设置"""
@@ -2285,7 +2497,7 @@ async def update_timeline(
 
     if not timeline:
         # 创建新的时间线
-        now = datetime.utcnow()
+        now = datetime.now(timezone.utc)
         timeline = Timeline(
             committee_id=committee_id,
             conference_date=new_date or date_type.today(),
@@ -2295,7 +2507,7 @@ async def update_timeline(
         db.add(timeline)
     else:
         # 更新现有时间线
-        now = datetime.utcnow()
+        now = datetime.now(timezone.utc)
 
         if new_date is not None or data.days_per_hour is not None:
             # 先根据当前流速计算到现在的会议日期
@@ -2318,7 +2530,7 @@ async def update_timeline(
     db.refresh(timeline)
 
     # 返回更新后的当前日期
-    elapsed_hours = (datetime.utcnow() - timeline.last_updated).total_seconds() / 3600
+    elapsed_hours = (datetime.now(timezone.utc) - timeline.last_updated).total_seconds() / 3600
     elapsed_days = elapsed_hours * timeline.hours_per_day
     current_date = timeline.conference_date + timedelta(days=elapsed_days)
 
@@ -2338,6 +2550,7 @@ async def update_timeline(
         "conference_date": timeline.conference_date.isoformat(),
         "days_per_hour": timeline.hours_per_day,
         "current_date": current_date.isoformat(),
+        "server_time": datetime.now(timezone.utc).isoformat(),
         "last_updated": timeline.last_updated.isoformat()
     }
 

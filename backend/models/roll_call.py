@@ -1,6 +1,6 @@
-from sqlalchemy import Column, Integer, String, Boolean, DateTime, ForeignKey
+from sqlalchemy import Column, Integer, Boolean, ForeignKey
 from datetime import datetime, timezone
-from database import Base
+from database import Base, UTCDateTime as DateTime
 
 
 class RollCall(Base):

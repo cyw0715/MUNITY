@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 from typing import List, Optional
 from pydantic import BaseModel
 from datetime import datetime, timezone
@@ -50,6 +50,12 @@ def create_vote(
     db: Session = Depends(get_db)
 ):
     """创建投票"""
+    if data.rule not in ("qualified_majority", "simple_majority", "custom"):
+        raise HTTPException(422, "未知投票规则")
+    if data.rule == "custom":
+        threshold = (data.custom_rule or {}).get("threshold")
+        if type(threshold) not in (int, float) or not 0 < threshold <= 1:
+            raise HTTPException(422, "通过阈值应大于 0 且不超过 100%")
     committee_id = get_staff_committee(current_user)
 
     # 检查是否有正在进行的投票
@@ -99,11 +105,11 @@ def list_votes(
 ):
     """获取投票列表"""
     committee_id = get_staff_committee(current_user)
-    votes = db.query(Vote).filter(Vote.committee_id == committee_id).order_by(Vote.created_at.desc()).all()
+    votes = db.query(Vote).options(selectinload(Vote.records)).filter(Vote.committee_id == committee_id).order_by(Vote.created_at.desc()).all()
 
     result = []
     for v in votes:
-        records = db.query(VoteRecord).filter(VoteRecord.vote_id == v.id).all()
+        records = v.records
         total = len(records)
         voted = len([r for r in records if r.choice])
         yes_count = len([r for r in records if r.choice == "yes"])

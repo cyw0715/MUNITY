@@ -7,14 +7,14 @@
         <p>动议管理 · 发言计时 · 议程控制</p>
       </div>
       <div class="header-actions">
-        <el-button size="small" @click="showAgendaDialog">修改议程</el-button>
+        <el-button v-if="hasFeature('agenda')" size="small" @click="showAgendaDialog">修改议程</el-button>
         <el-button type="primary" size="default" @click="showMotionDialog">新建动议</el-button>
       </div>
     </div>
 
     <!-- 顶部：当前议程 + 动议信息 -->
     <div class="status-bar">
-      <div class="status-item agenda-status">
+      <div v-if="hasFeature('agenda')" class="status-item agenda-status">
         <span class="status-label">当前议程</span>
         <span v-if="store.currentAgenda" class="status-value">{{ store.currentAgenda.title }}</span>
         <span v-else class="status-value placeholder">未设置</span>
@@ -74,7 +74,7 @@
                 {{ store.formattedUnitTime }}
               </div>
               <div class="timer-controls">
-                <button v-if="!store.timerRunning" class="ctrl-btn btn-start" @click="store.startLocalTick()">
+                <button v-if="!store.timerRunning" :disabled="store.isMainSpeakerMode && !store.currentSpeaker" class="ctrl-btn btn-start" @click="store.startLocalTick()">
                   <el-icon><VideoPlay /></el-icon> 开始
                 </button>
                 <button v-else class="ctrl-btn btn-pause" @click="store.stopLocalTick()">
@@ -88,6 +88,7 @@
               <!-- 发言内容记录 -->
               <div class="speech-area">
                 <el-input
+                  :key="(store.activeMotion?.id || 0) + '-' + store.currentSpeaker.id"
                   v-model="store.speechContent"
                   type="textarea"
                   :rows="3"
@@ -110,7 +111,7 @@
                 <div class="big-timer">{{ store.formattedTotalTime }}</div>
               </div>
               <div class="timer-controls" style="margin-top: 16px;">
-                <button v-if="!store.timerRunning" class="ctrl-btn btn-start" @click="store.startLocalTick()">
+                <button v-if="!store.timerRunning" :disabled="store.isMainSpeakerMode && !store.currentSpeaker" class="ctrl-btn btn-start" @click="store.startLocalTick()">
                   <el-icon><VideoPlay /></el-icon> 开始计时
                 </button>
                 <button v-else class="ctrl-btn btn-pause" @click="store.stopLocalTick()">
@@ -127,7 +128,7 @@
                 <div class="big-timer">{{ store.formattedUnitTime }}</div>
               </div>
               <div class="timer-controls" style="margin-top: 16px;">
-                <button v-if="!store.timerRunning" class="ctrl-btn btn-start" @click="store.startLocalTick()">
+                <button v-if="!store.timerRunning" :disabled="store.isMainSpeakerMode && !store.currentSpeaker" class="ctrl-btn btn-start" @click="store.startLocalTick()">
                   <el-icon><VideoPlay /></el-icon> 开始计时
                 </button>
                 <button v-else class="ctrl-btn btn-pause" @click="store.stopLocalTick()">
@@ -172,7 +173,7 @@
                 <div
                   class="speaker-row"
                   :class="{
-                    active: index === 0 && !speaker.has_spoken && !store.isMainSpeakerMode,
+                    active: store.currentSpeaker?.id === speaker.id,
                     spoken: speaker.has_spoken,
                     current: store.currentSpeaker?.id === speaker.id && store.timerRunning
                   }"
@@ -188,7 +189,7 @@
                   <span v-if="speaker.has_spoken" class="spk-status">
                     <el-tag size="small" type="info" round>{{ speaker.duration }}s</el-tag>
                   </span>
-                  <span v-else-if="index === 0 && !store.isMainSpeakerMode" class="spk-status">
+                  <span v-else-if="store.currentSpeaker?.id === speaker.id" class="spk-status">
                     <span class="active-badge">当前</span>
                   </span>
                   <button class="spk-remove" @click.stop="store.removeSpeaker(speaker.id)" title="移除">
@@ -337,8 +338,14 @@
 </template>
 
 <script setup>
+import {
+  ElAlert, ElButton, ElCol, ElDialog, ElDivider,
+  ElEmpty, ElForm, ElFormItem, ElIcon, ElInput,
+  ElInputNumber, ElMessage, ElOption, ElOptionGroup, ElRow,
+  ElSelect, ElTag
+} from 'element-plus'
+import { hasFeature } from '../../composables/useCommitteeFeatures'
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
-import { ElMessage } from 'element-plus'
 import { VideoPlay, VideoPause, CircleClose, Plus, Close, Edit, Microphone, Operation } from '@element-plus/icons-vue'
 import { useMeetingStore } from '../../stores/meeting'
 import api from '../../api'
@@ -492,6 +499,7 @@ async function handleCreateAgenda() {
     }
     await api.post('/api/staff/agenda', {
       title: newAgendaTitle.value.trim(),
+      parent_id: newAgendaParentId.value || null,
       level,
       order
     })
@@ -548,7 +556,7 @@ async function handleEndMotion() {
 
 // 发言操作
 function handleSelectSpeaker(speaker) {
-  if (store.currentSpeaker?.id === speaker.id) return
+  if (speaker.has_spoken || store.currentSpeaker?.id === speaker.id) return
   store.selectSpeaker(speaker)
 }
 

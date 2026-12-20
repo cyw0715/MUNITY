@@ -1,6 +1,6 @@
-from sqlalchemy import Column, Integer, String, Text, DateTime, JSON, ForeignKey
+from sqlalchemy import Column, Integer, String, Text, JSON, ForeignKey
 from datetime import datetime, timezone
-from database import Base
+from database import Base, UTCDateTime as DateTime
 
 
 class Directive(Base):

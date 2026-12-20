@@ -24,10 +24,24 @@ const lastCounts = ref({
 let pollTimer = null
 let initialized = false
 
+let session = 0
+export function resetNotifications() {
+  session++
+  clearInterval(pollTimer)
+  pollTimer = null
+  initialized = false
+  for (const key of Object.keys(lastCounts.value)) {
+    lastCounts.value[key] = 0
+    notifications.value[key] = false
+  }
+}
+
 export function useNotification(role) {
+  const id = JSON.parse(localStorage.getItem('user') || 'null')?.id
+  const storageKey = 'notification_counts_' + role + '_' + id
   // 从 localStorage 恢复上次的数量
   function restoreCounts() {
-    const saved = localStorage.getItem(`notification_counts_${role}`)
+    const saved = localStorage.getItem(storageKey)
     if (saved) {
       try {
         lastCounts.value = JSON.parse(saved)
@@ -37,18 +51,20 @@ export function useNotification(role) {
 
   // 保存数量到 localStorage
   function saveCounts() {
-    localStorage.setItem(`notification_counts_${role}`, JSON.stringify(lastCounts.value))
+    localStorage.setItem(storageKey, JSON.stringify(lastCounts.value))
   }
 
   // 检查新内容
   async function checkNewItems() {
+    const account = session
     try {
       if (role === 'staff') {
         const [dRes, docRes, uRes] = await Promise.all([
-          api.get('/api/staff/directives'),
+          api.get('/api/staff/directives').catch(() => ({ data: [] })),
           api.get('/api/staff/documents'),
-          api.get('/api/staff/updates')
+          api.get('/api/staff/updates').catch(() => ({ data: [] }))
         ])
+        if (account !== session) return
 
         const newDirectives = dRes.data.length
         const newDocuments = docRes.data.length
@@ -68,11 +84,12 @@ export function useNotification(role) {
         saveCounts()
       } else if (role === 'delegate') {
         const [uRes, mRes, msgRes, endRes] = await Promise.all([
-          api.get('/api/delegate/updates'),
-          api.get('/api/delegate/meeting-files'),
+          api.get('/api/delegate/updates').catch(() => ({ data: [] })),
+          api.get('/api/delegate/meeting-files').catch(() => ({ data: [] })),
           api.get('/api/delegate/async-messages/unread-count').catch(() => ({ data: { count: 0 } })),
           api.get('/api/delegate/endorsements').catch(() => ({ data: [] }))
         ])
+        if (account !== session) return
 
         const newUpdates = uRes.data.filter(u => u.type === 'text').length
         const newMeetingFiles = mRes.data.length
@@ -107,6 +124,7 @@ export function useNotification(role) {
 
   // 启动轮询
   function startPolling() {
+    stopPolling()
     restoreCounts()
     checkNewItems()
     pollTimer = setInterval(checkNewItems, 10000) // 每10秒检查一次

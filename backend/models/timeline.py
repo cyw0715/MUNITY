@@ -1,7 +1,7 @@
-from sqlalchemy import Column, Integer, Float, DateTime, Date, ForeignKey
+from sqlalchemy import Column, Integer, Float, Date, ForeignKey
 from sqlalchemy.orm import relationship
-from datetime import datetime, date, timezone
-from database import Base
+from datetime import datetime, timezone
+from database import Base, UTCDateTime as DateTime
 
 
 class Timeline(Base):

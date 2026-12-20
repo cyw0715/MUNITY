@@ -21,7 +21,7 @@
 - 🔔 **WebSocket 实时推送** - 新消息即时通知，无需手动刷新
 - 📈 **服务器资源监控** - CPU/内存/磁盘历史曲线 + 每 2 秒实时推送
 - ⏱️ **时间线** - 会议时间模拟
-- 💾 **存档/恢复** - 会议状态保存与恢复
+- 💾 **存档/恢复** - 点名存档恢复、全库自动快照和附件校验
 
 ### 技术栈
 - **后端**: FastAPI + SQLAlchemy + SQLite
@@ -37,9 +37,9 @@
 ## 快速开始
 
 ### 环境要求
-- Python 3.10+
-- Node.js 18+
-- npm 或 pnpm
+- Python 3.11+（验证环境为 3.11）
+- Node.js 20.19 至 20.x，或 22.12 及以上
+- npm 10+
 
 ### 安装步骤
 
@@ -51,14 +51,16 @@ cd MUNITY
 
 2. 安装后端依赖
 ```bash
+python3 -m venv .venv
+source .venv/bin/activate
 cd backend
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
 ```
 
 3. 安装前端依赖
 ```bash
 cd ../frontend
-npm install
+npm ci
 ```
 
 4. 构建前端
@@ -69,7 +71,7 @@ npm run build
 5. 启动服务
 ```bash
 cd ../backend
-python3 -m uvicorn main:app --host 0.0.0.0 --port 8000
+python3 -m uvicorn main:app --host 127.0.0.1 --port 8000
 ```
 
 6. 访问系统
@@ -81,12 +83,23 @@ python3 -m uvicorn main:app --host 0.0.0.0 --port 8000
 | 管理员 | admin | 通过环境变量 DEFAULT_ADMIN_PASSWORD 设置（未设置时启动日志打印一次性随机密码） |
 | 学团 | 由管理员创建 | 创建时设定 |
 
+### 数据与会议规则
+
+- 默认数据目录为 backend。服务启动时按 SQLite user_version 升级，旧库在 backups 下生成升级前副本。升级前仍须整体备份数据库、上传与配置。
+- 自动快照每 30 秒运行，记录业务表与引用的附件，不含密码哈希。仅在所有业务表为空时尝试恢复。恢复前须设置 DEFAULT_ADMIN_PASSWORD。登录后由管理员重置学团密码，再由学团重置代表密码。普通重启保持已有密码。完整恢复及回滚见 [部署与恢复](deploy/README.md)。
+- 手工存档的恢复按钮只覆盖点名。旧版仅记代表团、会场不符或名单发生变动的存档都会被拒绝。历史发言记录缺少唯一关联时标为待核对。删除动议会隐藏动议并保留发言历史。
+- 公开消息默认只发当前会场。跨会场需明确选择，可按会场撤回或整批撤回。私密和代表团消息按接收者所在会场分发。
+- 议程、时间线、指令和局势更新的独立功能入口受会场开关控制。关闭议程和指令时仍可主持、查看其他会议记录。
+- 文件标题或正文修订会存下旧版本与联署记录，当前版本重新审批。变更文件类型或修改已发布稿件需重新提交。旧版纯文本发布记录无法可靠关联原文时，由学团在文件管理中按发布记录手动撤回。
+- 简单多数按赞成票多于反对票判定。2/3 和自定义比例以有投票权的代表团总数为分母。保留提前结束和否决权规则，结束时提示尚未投票的团数。自定义比例范围为大于 0 至 100%。
+
 ### 环境变量（生产环境必读）
 
 | 变量 | 说明 | 默认 |
 |------|------|------|
+| `MUNITY_DATA_DIR` | 数据库、上传、快照及监控数据的根目录 | backend 的绝对路径 |
 | `SECRET_KEY` | JWT 签名密钥。**生产环境必须设置**，否则启动即退出 | 开发环境随机生成（重启后旧 token 失效） |
-| `DEFAULT_ADMIN_PASSWORD` | 首次启动创建的管理员口令，至少 8 位且不得为常见弱口令 | 随机生成并打印到日志 |
+| `DEFAULT_ADMIN_PASSWORD` | 首次初始化及空库快照恢复使用，至少 8 位且不超过 72 个 UTF-8 字节 | 开发初始化可随机生成，空库恢复必须配置 |
 | `ENV` | 设为 `production` 时启用生产校验（要求 SECRET_KEY、收紧 CORS） | 空 |
 | `CORS_ORIGINS` | 允许的跨域来源，逗号分隔 | 开发环境放行 localhost |
 | `LOGIN_RATE_LIMIT_PER_MINUTE` | 单 IP 每分钟登录尝试上限 | 5 |
@@ -144,35 +157,25 @@ mun-os/
 
 ## 部署
 
-`deploy/` 目录提供了一键部署脚本与配置：
+参见 [部署与恢复说明](deploy/README.md)。后端、前端和迁移必须来自同一提交。计时同步请求须带有 timer-state 返回的 version。联署审批需提交当前 revision。升级后请刷新已打开的客户端。
 
-- `deploy/deploy.sh` — 安装依赖、构建前端、配置 Nginx 与 systemd
-- `deploy/munity.service` — systemd 单元（含 `ProtectSystem` 等沙箱加固）
-- `deploy/nginx.conf` — Nginx 站点配置模板
+## 回归测试
 
-### Nginx 必须转发 WebSocket 升级头
+在仓库根目录执行，先激活项目虚拟环境。以下测试使用独立临时数据目录，不读取会议数据。迁移测试需要 Git 中存在被审计的 e348178 提交。
 
-反代 `/api/` 时若缺少以下配置，`/api/ws/*` 会退化成普通 HTTP 请求并返回 404，
-导致**所有实时功能静默失效**（消息通知、会议同步、资源实时监控）：
-
-```nginx
-location /api/ {
-    proxy_pass http://127.0.0.1:8000;
-    proxy_http_version 1.1;
-    proxy_set_header Upgrade $http_upgrade;
-    proxy_set_header Connection $connection_upgrade;   # 需在 http{} 定义 map
-    proxy_read_timeout 3600s;                          # 避免空闲长连接被切断
-}
+```bash
+python -m pip install -r backend/requirements.txt httpx==0.28.1
+npm ci --prefix frontend
+python tests/check.py
+python tests/lifespan.py
+python tests/migration.py
+node tests/ui-inventory.cjs
+node tests/store-check.cjs
+npm run build --prefix frontend
+npm audit --prefix frontend
 ```
 
-其中 `map` 需定义在 `http` 上下文（可放在 `/etc/nginx/conf.d/websocket_upgrade.conf`）：
-
-```nginx
-map $http_upgrade $connection_upgrade {
-    default upgrade;
-    ''      close;
-}
-```
+`tests/check.py` 输出 tests/checks.json 和 tests/routes.csv。前端测试使用实际 Vue、Pinia 与模拟时钟，结果在 tests/store-checks.json。Linux 下可安装 Nginx 并在构建完成后运行 `NGINX_BIN=/usr/sbin/nginx python tests/proxy.py`，通过本机临时端口测试真实 WebSocket 和上传链路。运行时 Python 版本锁来自 backend/requirements.in，可用 uv pip compile --universal --python-version 3.11 更新。
 
 ## 贡献指南
 

@@ -1,6 +1,5 @@
-from fastapi import WebSocket, WebSocketDisconnect
-from typing import Dict, Set
-import json
+from fastapi import WebSocket
+from typing import Dict
 import logging
 
 logger = logging.getLogger(__name__)
@@ -20,14 +19,20 @@ class WebSocketManager:
         if user_id not in self.active_connections:
             self.active_connections[user_id] = []
         self.active_connections[user_id].append(websocket)
-        if user_id not in self.user_committees:
-            self.user_committees[user_id] = set()
-        if committee_ids:
-            for cid in committee_ids:
-                self.user_committees[user_id].add(cid)
-        elif committee_id is not None:
-            self.user_committees[user_id].add(committee_id)
+        self.user_committees[user_id] = set(committee_ids or ([committee_id] if committee_id else []))
         logger.info(f"WebSocket 用户 {user_id} 已连接 (共 {self._total_connections()} 个连接)")
+
+    def refresh_user(self, user_id, committees):
+        if user_id in self.active_connections:
+            self.user_committees[user_id] = set(committees)
+
+    def forget_user(self, user_id):
+        self.active_connections.pop(user_id, None)
+        self.user_committees.pop(user_id, None)
+
+    def remove_committee(self, committee_id):
+        for rooms in list(self.user_committees.values()):
+            rooms.discard(committee_id)
 
     def disconnect(self, websocket: WebSocket, user_id: int):
         if user_id in self.active_connections:
@@ -91,9 +96,9 @@ class WebSocketManager:
 
     async def broadcast_committee(self, committee_id: int, message: dict):
         """向指定委员会的所有在线用户广播"""
-        for uid, committees in self.user_committees.items():
+        for uid, committees in list(self.user_committees.items()):
             if committee_id in committees:
-                await self.send_to_user(uid, message)
+                await self.send_to_user(uid, {**message, "committee_id": committee_id})
 
     async def send_to_committee_members(self, committee_id: int, message: dict, db_session=None):
         """向指定委员会的所有用户广播（通过数据库查询，不依赖 WS 注册的 committee）"""

@@ -53,12 +53,16 @@
 </template>
 
 <script setup>
+import {
+  ElButton, ElCard, ElDatePicker, ElForm, ElFormItem,
+  ElInputNumber, ElMessage, ElTag
+} from 'element-plus'
 import { ref, computed, onMounted, onUnmounted } from 'vue'
-import { ElMessage } from 'element-plus'
 import api from '../../api'
 import { useWebSocket } from '../../composables/useWebSocket'
 
-const timeline = ref(null)
+import { useTimelineClock } from '../../composables/useTimelineClock'
+const { timeline, sync } = useTimelineClock()
 const form = ref({
   conference_date: '',
   days_per_hour: 1.0
@@ -68,7 +72,7 @@ let refreshTimer = null
 function formatDate(dateStr) {
   if (!dateStr) return '-'
   const d = new Date(dateStr)
-  return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`
+  return `${d.getUTCFullYear()}年${d.getUTCMonth() + 1}月${d.getUTCDate()}日`
 }
 
 // 计算已经过的会议天数
@@ -93,7 +97,7 @@ const elapsedHours = computed(() => {
 const fetchTimeline = async () => {
   try {
     const res = await api.get('/api/staff/timeline')
-    timeline.value = res.data.conference_date ? res.data : null
+    sync(res.data.conference_date ? res.data : null)
     if (timeline.value && !form.value.conference_date) {
       form.value.conference_date = timeline.value.conference_date
       form.value.days_per_hour = timeline.value.days_per_hour
@@ -108,7 +112,7 @@ const saveTimeline = async () => {
   }
   try {
     const res = await api.put('/api/staff/timeline', form.value)
-    timeline.value = res.data
+    sync(res.data)
     ElMessage.success('时间线已更新')
   } catch (e) {
     ElMessage.error('保存失败')
@@ -122,7 +126,7 @@ const refreshTimeline = async () => {
 
 onMounted(() => {
   fetchTimeline()
-  refreshTimer = setInterval(fetchTimeline, 1000)
+  refreshTimer = setInterval(fetchTimeline, 30000)
   const ws = useWebSocket()
   ws.on('timeline_changed', fetchTimeline)
 })

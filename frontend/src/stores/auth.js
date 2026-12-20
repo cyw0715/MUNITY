@@ -8,8 +8,8 @@ export const useAuthStore = defineStore('auth', () => {
   const isLoggedIn = computed(() => !!token.value)
 
   function setAuth(tokenData, userData) {
-    token.value = tokenData
     user.value = userData
+    token.value = tokenData
     localStorage.setItem('token', tokenData)
     localStorage.setItem('user', JSON.stringify(userData))
   }

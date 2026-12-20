@@ -58,6 +58,10 @@
 </template>
 
 <script setup>
+import {
+  ElButton, ElCard, ElDialog, ElEmpty, ElIcon,
+  ElInput
+} from 'element-plus'
 import { ref, onMounted, onUnmounted } from 'vue'
 import api from '../../api'
 import { Search } from '@element-plus/icons-vue'

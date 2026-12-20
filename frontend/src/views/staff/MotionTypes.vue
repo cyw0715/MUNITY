@@ -95,8 +95,13 @@
 </template>
 
 <script setup>
+import {
+  ElButton, ElCard, ElCol, ElDialog, ElDivider,
+  ElEmpty, ElForm, ElFormItem, ElInput, ElInputNumber,
+  ElMessage, ElMessageBox, ElRow, ElSwitch, ElTable,
+  ElTableColumn, ElTag
+} from 'element-plus'
 import { ref, onMounted } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
 import api from '../../api'
 import { defaultMotionTypes, resolveMotionTypes, toStoredMotionTypes } from '../../constants/motionTypes'
 

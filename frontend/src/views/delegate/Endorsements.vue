@@ -95,8 +95,12 @@
 </template>
 
 <script setup>
+import {
+  ElAlert, ElButton, ElCard, ElDialog, ElDivider,
+  ElEmpty, ElIcon, ElMessage, ElMessageBox, ElRadioButton,
+  ElRadioGroup, ElTag
+} from 'element-plus'
 import { ref, computed, onMounted, onUnmounted } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
 import { Loading } from '@element-plus/icons-vue'
 import api from '../../api'
 import { useWebSocket } from '../../composables/useWebSocket'
@@ -187,7 +191,7 @@ async function handleReview(item, status) {
       cancelButtonText: '取消',
       type: status === 'approved' ? 'success' : 'warning'
     })
-    await api.put(`/api/delegate/endorsements/${item.id}`, { status })
+    await api.put(`/api/delegate/endorsements/${item.id}`, { status, revision: item.revision })
     ElMessage.success(`已${action}`)
     loadPending()
     loadMyFiles()

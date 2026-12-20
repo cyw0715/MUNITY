@@ -103,7 +103,7 @@
                 </span>
                 <span class="msg-target">
                   <el-icon><ArrowRight /></el-icon>
-                  {{ formatRecipients(item) }}
+                  {{ roomName(item.committee_id) }} · {{ formatRecipients(item) }}
                 </span>
                 <span class="msg-time">{{ formatTime(item.created_at) }}</span>
               </div>
@@ -111,6 +111,7 @@
               <div class="msg-excerpt">{{ truncate(item.content, 120) }}</div>
             </div>
             <div class="msg-actions">
+              <el-button v-if="item.batch_id" text type="danger" @click="handleDelete(item, true)">整批撤回</el-button>
               <el-tooltip content="撤回" placement="top">
                 <el-button
                   text
@@ -144,15 +145,20 @@
             :class="['vis-card', { active: form.visibility === v.value }]"
             @click="form.visibility = v.value"
           >
-            <el-icon :size="22">{{ v.icon }}</el-icon>
+            <el-icon :size="22"><component :is="v.icon" /></el-icon>
             <span class="vis-label">{{ v.label }}</span>
             <span class="vis-desc">{{ v.desc }}</span>
           </div>
         </div>
 
+        <el-form-item v-if="form.visibility === 'public'" label="发送会场（可多选）">
+          <el-select v-model="form.committee_ids" multiple>
+            <el-option v-for="room in rooms" :key="room.id" :value="room.id" :label="room.name" />
+          </el-select>
+        </el-form-item>
         <el-form-item v-if="form.visibility === 'private'" label="选择接收代表（可多选）">
           <el-select v-model="form.receiver_ids" multiple filterable collapse-tags placeholder="搜索代表姓名或席位..." style="width: 100%">
-            <el-option-group v-for="d in delegations" :key="d.id" :label="d.name">
+            <el-option-group v-for="d in delegations" :key="d.id" :label="roomName(d.committee_id) + ' · ' + d.name">
               <el-option
                 v-for="m in getDelegationMembers(d.id)"
                 :key="m.id"
@@ -164,7 +170,7 @@
         </el-form-item>
         <el-form-item v-if="form.visibility === 'delegation'" label="选择接收代表团（可多选）">
           <el-select v-model="form.receiver_delegation_ids" multiple filterable collapse-tags placeholder="选择代表团..." style="width: 100%">
-            <el-option v-for="d in delegations" :key="d.id" :label="d.name" :value="d.id" />
+            <el-option v-for="d in delegations" :key="d.id" :label="roomName(d.committee_id) + ' · ' + d.name" :value="d.id" />
           </el-select>
         </el-form-item>
 
@@ -217,8 +223,12 @@
 </template>
 
 <script setup>
+import {
+  ElButton, ElDialog, ElDivider, ElForm, ElFormItem,
+  ElIcon, ElInput, ElMessage, ElMessageBox, ElOption,
+  ElOptionGroup, ElSelect, ElTag, ElTooltip
+} from 'element-plus'
 import { ref, computed, onMounted, onUnmounted } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus, Message, Loading, ChatDotSquare, Delete, UserFilled, ArrowRight, Lock, Select, Avatar, Edit } from '@element-plus/icons-vue'
 import api from '../../api'
 import { useWebSocket } from '../../composables/useWebSocket'
@@ -250,9 +260,9 @@ const tabs = computed(() => [
 ])
 
 const visibilityOptions = [
-  { value: 'public', label: '公开', icon: 'Select', desc: '委员会内所有代表可见', color: '#16a34a' },
-  { value: 'delegation', label: '代表团', icon: 'Avatar', desc: '仅指定代表团成员可见', color: '#d97706' },
-  { value: 'private', label: '私密', icon: 'Lock', desc: '仅指定代表本人可见', color: '#dc2626' },
+  { value: 'public', label: '公开', icon: Select, desc: '委员会内所有代表可见', color: '#16a34a' },
+  { value: 'delegation', label: '代表团', icon: Avatar, desc: '仅指定代表团成员可见', color: '#d97706' },
+  { value: 'private', label: '私密', icon: Lock, desc: '仅指定代表本人可见', color: '#dc2626' },
 ]
 
 const filteredMessages = computed(() => {
@@ -301,14 +311,21 @@ function getDelegationMembers(delegationId) {
   return allDelegates.value.filter(d => d.delegation_id === delegationId)
 }
 
+const rooms = ref([])
+const currentRoom = ref(null)
+const roomName = id => rooms.value.find(r => r.id === id)?.name || ('会场 ' + id)
+
 async function loadData() {
   loading.value = true
   try {
     const params = activeTab.value !== 'all' ? { visibility: activeTab.value } : {}
-    const [mRes, availRes] = await Promise.all([
+    const [mRes, availRes, roomRes, current] = await Promise.all([
       api.get('/api/staff/async-messages', { params }),
-      api.get('/api/staff/available-delegates').catch(() => null)
+      api.get('/api/staff/available-delegates').catch(() => null),
+      api.get('/api/staff/my-committees'), api.get('/api/staff/committee')
     ])
+    rooms.value = roomRes.data
+    currentRoom.value = current.data.id
     messages.value = mRes.data
     if (availRes?.data) {
       delegations.value = availRes.data.delegations || []
@@ -330,7 +347,7 @@ async function loadData() {
 }
 
 function showCreateDialog() {
-  form.value = { visibility: 'public', receiver_ids: [], receiver_delegation_ids: [], title: '', content: '' }
+  form.value = { committee_ids: currentRoom.value ? [currentRoom.value] : [], visibility: 'public', receiver_ids: [], receiver_delegation_ids: [], title: '', content: '' }
   createDialogVisible.value = true
 }
 
@@ -345,12 +362,14 @@ async function handleCreate() {
   if (form.value.visibility === 'private' && (!form.value.receiver_ids || form.value.receiver_ids.length === 0)) { ElMessage.warning('请至少选择一个接收代表'); return }
   if (form.value.visibility === 'delegation' && (!form.value.receiver_delegation_ids || form.value.receiver_delegation_ids.length === 0)) { ElMessage.warning('请至少选择一个接收代表团'); return }
 
+  if (form.value.visibility === 'public' && !form.value.committee_ids.length) return ElMessage.warning('请选择会场')
   createLoading.value = true
   try {
     await api.post('/api/staff/async-messages', {
       visibility: form.value.visibility,
-      receiver_ids: form.value.receiver_ids || [],
-      receiver_delegation_ids: form.value.receiver_delegation_ids || [],
+      committee_ids: form.value.committee_ids,
+      receiver_ids: form.value.visibility === 'private' ? form.value.receiver_ids : [],
+      receiver_delegation_ids: form.value.visibility === 'delegation' ? form.value.receiver_delegation_ids : [],
       title: form.value.title.trim(),
       content: form.value.content.trim()
     })
@@ -364,14 +383,14 @@ async function handleCreate() {
   }
 }
 
-async function handleDelete(item) {
+async function handleDelete(item, batch = false) {
   try {
     await ElMessageBox.confirm(
-      `确定撤回「${item.title}」？`,
+      (batch ? "所有目标会场将同时撤回。" : roomName(item.committee_id) + " ") + `确定撤回「${item.title}」？`,
       '撤回确认',
       { confirmButtonText: '撤回', cancelButtonText: '取消', type: 'warning' }
     )
-    await api.delete(`/api/staff/async-messages/${item.id}`)
+    await api.delete(`/api/staff/async-messages/${item.id}`, { params: { batch } })
     ElMessage.success('已撤回')
     loadData()
   } catch (e) {
@@ -387,8 +406,8 @@ onMounted(() => {
   const handler = () => loadData()
   ws.on('new_async_message', handler)
   wsCleanup = () => ws.off('new_async_message', handler)
-  // 也监听通配符
-  ws2Cleanup = () => {}
+  ws.on('async_messages_changed', handler)
+  ws2Cleanup = () => ws.off('async_messages_changed', handler)
 })
 onUnmounted(() => {
   if (wsCleanup) wsCleanup()

@@ -6,7 +6,8 @@
 import sqlite3
 import json
 
-DB_PATH = "mun_os.db"
+from database import engine
+DB_PATH = engine.url.database
 
 conn = sqlite3.connect(DB_PATH)
 c = conn.cursor()

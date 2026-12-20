@@ -47,7 +47,7 @@
         </div>
         <el-icon class="stat-arrow"><ArrowRight /></el-icon>
       </div>
-      <div class="stat-card" @click="$router.push('/staff/agenda')">
+      <div v-if="committee?.features?.includes('agenda')" class="stat-card" @click="$router.push('/staff/agenda')">
         <div class="stat-icon" style="background: linear-gradient(135deg, #00b894, #00a381)">
           <el-icon :size="24"><List /></el-icon>
         </div>
@@ -62,6 +62,9 @@
 </template>
 
 <script setup>
+import {
+  ElCard, ElEmpty, ElIcon, ElTag
+} from 'element-plus'
 import { ref, onMounted } from 'vue'
 import api from '../../api'
 import { OfficeBuilding, User, Avatar, List, ArrowRight } from '@element-plus/icons-vue'
@@ -81,7 +84,7 @@ onMounted(async () => {
       api.get('/api/staff/committee'),
       api.get('/api/staff/delegates'),
       api.get('/api/staff/delegations'),
-      api.get('/api/staff/agenda')
+      api.get('/api/staff/agenda').catch(() => ({ data: [] }))
     ])
     committee.value = cRes.data
     stats.value.delegates = dRes.data.length

@@ -155,6 +155,11 @@
 </template>
 
 <script setup>
+import {
+  ElAvatar, ElBreadcrumb, ElBreadcrumbItem, ElButton, ElDivider,
+  ElDropdown, ElDropdownItem, ElDropdownMenu, ElIcon, ElMenu,
+  ElMenuItem, ElMessage, ElTooltip
+} from 'element-plus'
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore } from '../../stores/auth'
@@ -164,7 +169,6 @@ import ChangePassword from '../../components/ChangePassword.vue'
 import CommitteeBrand from '../../components/CommitteeBrand.vue'
 import { setCommitteeFeatures, hasFeature } from '../../composables/useCommitteeFeatures'
 import { useNotification } from '../../composables/useNotification'
-import { ElMessage } from 'element-plus'
 
 const route = useRoute()
 const router = useRouter()
@@ -238,6 +242,7 @@ const onWsDocumentsChanged = (data) => {
   notifications.value.documents = true
 }
 
+let disposed = false
 onMounted(async () => {
   document.addEventListener('fullscreenchange', handleFullscreenChange)
   try {
@@ -246,6 +251,7 @@ onMounted(async () => {
       api.get('/api/staff/committee').catch(() => ({ data: null })),
       api.get('/api/staff/my-committees')
     ])
+    if (disposed) return
     if (committeeRes.data) {
       activeCommitteeId.value = committeeRes.data.id
       activeCommitteeName.value = committeeRes.data.name
@@ -263,9 +269,11 @@ onMounted(async () => {
       activeCommitteeName.value = allCommittees[0].name
     }
   } catch (e) {}
+  if (disposed) return
   startPolling()
   // WS 实时闪烁通知
   import('../../composables/useWebSocket').then(({ useWebSocket }) => {
+    if (disposed) return
     wsRef = useWebSocket()
     wsRef.on('new_async_message', onWsAsyncMessage)
     wsRef.on('directives_changed', onWsDirectivesChanged)
@@ -295,6 +303,7 @@ async function handleSwitchCommittee(committeeId) {
 }
 
 onUnmounted(() => {
+  disposed = true
   document.removeEventListener('fullscreenchange', handleFullscreenChange)
   stopPolling()
   if (wsRef && wsHandlersRegistered) {

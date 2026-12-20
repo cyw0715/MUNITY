@@ -257,8 +257,13 @@
 </template>
 
 <script setup>
+import {
+  ElButton, ElCard, ElDialog, ElDivider, ElEmpty,
+  ElForm, ElFormItem, ElIcon, ElInput, ElMessage,
+  ElMessageBox, ElOption, ElOptionGroup, ElPopover, ElSelect,
+  ElTable, ElTableColumn, ElTag, ElTooltip, ElUpload
+} from 'element-plus'
 import { ref, computed, onMounted, onUnmounted } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
 import { Search } from '@element-plus/icons-vue'
 import api from '../../api'
 import { useWebSocket } from '../../composables/useWebSocket'
@@ -329,10 +334,18 @@ function removeDelegation(dId) {
   selectedVisibility.value = selectedVisibility.value.filter(id => !memberIds.includes(id))
 }
 
+async function getFiles(keyword = '') {
+  const params = { keyword }
+  const [docs, files] = await Promise.all(['documents', 'staff-files'].map(
+    path => api.get('/api/staff/' + path, { params })
+  ))
+  return { data: [...docs.data, ...files.data].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at)) }
+}
+
 async function loadData() {
   try {
     const [docRes, dRes, delRes, comRes] = await Promise.all([
-      api.get('/api/staff/documents'),
+      getFiles(),
       api.get('/api/staff/delegations'),
       api.get('/api/staff/delegates'),
       api.get('/api/staff/committee')
@@ -350,7 +363,7 @@ async function handleSearch() {
     return
   }
   try {
-    const res = await api.get('/api/staff/documents?keyword=' + encodeURIComponent(keyword.value))
+    const res = await getFiles(keyword.value)
     searchResults.value = res.data
     searchDialogVisible.value = true
   } catch (e) {
@@ -449,7 +462,7 @@ async function handlePublish() {
 async function handleRecall(item) {
   await ElMessageBox.confirm('确定撤回该文件？撤回后代表将无法看到。', '提示', { type: 'warning' })
   try {
-    await api.put(`/api/staff/documents/${item.id}/recall`)
+    await api.put(item.type === 'staff_file' ? '/api/staff/staff-files/' + item.id + '/status?withdrawn=true' : `/api/staff/documents/${item.id}/recall`)
     ElMessage.success('撤回成功')
     loadData()
   } catch (e) {
@@ -460,7 +473,7 @@ async function handleRecall(item) {
 async function handleRestore(item) {
   await ElMessageBox.confirm('确定恢复该文件？恢复后代表将可以看到。', '提示', { type: 'info' })
   try {
-    await api.put(`/api/staff/documents/${item.id}/restore`)
+    await api.put(item.type === 'staff_file' ? '/api/staff/staff-files/' + item.id + '/status?withdrawn=false' : `/api/staff/documents/${item.id}/restore`)
     ElMessage.success('恢复成功')
     loadData()
   } catch (e) {
@@ -472,12 +485,14 @@ onMounted(() => {
   loadData()
   const ws = useWebSocket()
   ws.on('documents_changed', loadData)
+  ws.on('updates_changed', loadData)
   // 兜底：每 30 秒自动刷新
   pollTimer.value = setInterval(loadData, 30000)
 })
 onUnmounted(() => {
   const ws = useWebSocket()
   ws.off('documents_changed', loadData)
+  ws.off('updates_changed', loadData)
   if (pollTimer.value) clearInterval(pollTimer.value)
 })
 </script>

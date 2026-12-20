@@ -4,7 +4,7 @@
       <template #header>
         <div class="card-header">
           <span>存档/恢复</span>
-          <el-button type="primary" @click="handleArchive">存档当前会议状态</el-button>
+          <el-button type="primary" @click="handleArchive">创建存档（仅可恢复点名）</el-button>
         </div>
       </template>
 
@@ -20,9 +20,9 @@
             {{ new Date(row.created_at).toLocaleString('zh-CN') }}
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="120">
+        <el-table-column label="操作" width="140">
           <template #default="{ row }">
-            <el-button size="small" type="warning" @click="handleRestore(row.filename)">恢复</el-button>
+            <el-button size="small" type="warning" @click="handleRestore(row.filename)">恢复点名</el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -32,8 +32,11 @@
 </template>
 
 <script setup>
+import {
+  ElButton, ElCard, ElEmpty, ElMessage, ElMessageBox,
+  ElTable, ElTableColumn
+} from 'element-plus'
 import { ref, onMounted } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
 import api from '../../api'
 
 const archives = ref([])
@@ -56,12 +59,14 @@ async function handleArchive() {
 }
 
 async function handleRestore(filename) {
-  await ElMessageBox.confirm('确定从该存档恢复？当前点名状态将被覆盖。', '提示', { type: 'warning' })
+  const url = '/api/staff/archives/' + filename + '/restore'
   try {
-    await api.post(`/api/staff/archives/${filename}/restore`)
+    const { data } = await api.post(url, null, { params: { preview: true } })
+    await ElMessageBox.confirm('仅覆盖点名。出席人数将从 ' + data.before + ' 变为 ' + data.after + '（共 ' + data.total + ' 人），是否继续？', '恢复点名', { type: 'warning' })
+    await api.post(url)
     ElMessage.success('恢复成功')
   } catch (e) {
-    ElMessage.error('恢复失败')
+    if (e !== 'cancel' && e !== 'close') ElMessage.error(e.response?.data?.detail || '恢复失败')
   }
 }
 

@@ -1,12 +1,13 @@
 """服务器资源监控 — 后台采集 CPU/内存/磁盘数据"""
 import os
+from config import DATA_DIR
 import json
 import time
 import threading
 import psutil
 import logging
 
-MONITOR_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "monitor_data.json")
+MONITOR_FILE = str(DATA_DIR / "monitor_data.json")
 INTERVAL = 60  # 历史采集间隔（秒）
 MAX_ENTRIES = 1440  # 最多保留 24h 数据
 REALTIME_INTERVAL = 2  # 实时采样间隔（秒）
@@ -20,6 +21,7 @@ class ServerMonitor:
         self.history: list = []
         self.realtime: list = []
         self.lock = threading.Lock()
+        self._stop = threading.Event()
         self.running = False
         self.thread: threading.Thread = None
         self._load_history()
@@ -76,8 +78,7 @@ class ServerMonitor:
 
     def _run(self):
         # 历史循环只负责归档，指标由实时采样提供，避免重复调用 cpu_percent 破坏采样窗口
-        while self.running:
-            time.sleep(INTERVAL)
+        while not self._stop.wait(INTERVAL):
             with self.lock:
                 snapshot = dict(self.realtime[-1]) if self.realtime else None
             if snapshot is None:
@@ -101,6 +102,7 @@ class ServerMonitor:
             psutil.cpu_percent(interval=None)
         except Exception:
             pass
+        self._stop.clear()
         self.running = True
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
@@ -108,8 +110,9 @@ class ServerMonitor:
 
     def stop(self):
         self.running = False
+        self._stop.set()
         if self.thread:
-            self.thread.join(timeout=3)
+            self.thread.join()
         logger.info("服务器监控已停止")
 
     def get_current(self) -> dict:

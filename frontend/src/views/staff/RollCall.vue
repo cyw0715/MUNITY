@@ -71,8 +71,11 @@
 </template>
 
 <script setup>
+import {
+  ElButton, ElCard, ElCollapse, ElCollapseItem, ElEmpty,
+  ElIcon, ElMessage, ElTag
+} from 'element-plus'
 import { ref, computed, onMounted, onUnmounted } from 'vue'
-import { ElMessage } from 'element-plus'
 import { Check, Close } from '@element-plus/icons-vue'
 import api from '../../api'
 import { useWebSocket } from '../../composables/useWebSocket'

@@ -2,8 +2,8 @@ from fastapi import FastAPI, Request, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
-from database import engine, Base, SessionLocal
-from models import User, Committee
+from database import engine, SessionLocal
+from models import User
 from services import hash_password, require_role, validate_password_strength
 from routers import auth_router, admin_router, staff_router, delegate_router
 from routers.vote import router as vote_router
@@ -24,7 +24,8 @@ import logging
 logger = logging.getLogger(__name__)
 
 # 创建数据库表
-Base.metadata.create_all(bind=engine)
+from migrate import upgrade
+upgrade(engine)
 
 app = FastAPI(title="MUNITY OS", version="1.0.0")
 
@@ -151,7 +152,6 @@ async def _realtime_monitor_task():
 @app.on_event("startup")
 def on_startup():
     """启动时初始化"""
-    monitor.start()
     auto_saver.restore_state()
 
     # 初始化默认管理员：优先环境变量；未提供则仅开发环境创建随机口令
@@ -183,6 +183,7 @@ def on_startup():
     finally:
         db.close()
 
+    monitor.start()
     auto_saver.start()
 
 
@@ -215,25 +216,23 @@ def on_shutdown():
     """关闭时保存状态"""
     monitor.stop()
     auto_saver.stop()
-    auto_saver._save_state()
-    print("[AutoSave] 关闭前状态已保存")
+    if auto_saver._save_state():
+        logger.info("关闭前状态已保存")
+
+
+@app.get("/api/health")
+def health():
+    with engine.connect() as connection:
+        connection.exec_driver_sql("SELECT 1")
+    return {"ok": auto_saver.enabled}
 
 
 @app.get("/api/system/status")
 def system_status(current_user=Depends(require_role("admin"))):
     """系统状态接口（仅管理员）"""
-    save_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "auto_saves", "meeting_state.json")
-    last_save = None
-    if os.path.exists(save_file):
-        import json
-        with open(save_file, "r") as f:
-            data = json.load(f)
-            last_save = data.get("saved_at")
-    return {
-        "auto_save_enabled": True,
-        "save_interval": 30,
-        "last_save": last_save
-    }
+    from auto_save import SAVE_INTERVAL
+    return {"auto_save_enabled": auto_saver.enabled, "save_interval": SAVE_INTERVAL,
+            "last_save": auto_saver.last_save, "last_error": auto_saver.error}
 
 
 @app.get("/api/system/monitor")

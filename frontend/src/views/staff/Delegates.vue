@@ -117,15 +117,17 @@
     </el-dialog>
 
     <!-- 批量导入对话框 -->
-    <el-dialog v-model="batchDialogVisible" title="批量导入代表" width="500px">
+    <el-dialog v-model="batchDialogVisible" @closed="batchText = ''" title="批量导入代表" width="500px">
       <p style="margin-bottom: 12px; color: #909399; font-size: 13px">
         每行一个用户，格式：<code>账号 密码 席位 代表团</code>（空格分隔，代表团可选）
       </p>
       <el-input
         v-model="batchText"
+        autocomplete="off"
+        :spellcheck="false"
         type="textarea"
         :rows="10"
-        placeholder="user1 pass123 中国代表1 中国&#10;user2 pass456 美国代表1 美国&#10;user3 pass789 英国代表1 英国"
+        placeholder="每行输入账号、密码、席位及可选代表团，以空格分开"
       />
       <el-form style="margin-top: 12px">
         <el-form-item label="默认代表团">
@@ -143,8 +145,12 @@
 </template>
 
 <script setup>
+import {
+  ElButton, ElCard, ElDialog, ElForm, ElFormItem,
+  ElInput, ElMessage, ElMessageBox, ElOption, ElSelect,
+  ElSwitch, ElTable, ElTableColumn, ElTag, ElTooltip
+} from 'element-plus'
 import { ref, onMounted } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
 import api from '../../api'
 
 const delegates = ref([])
@@ -304,8 +310,8 @@ async function handleDelete(delegate) {
 }
 
 async function handleBatchImport() {
-  const lines = batchText.value.trim().split('\n').filter(l => l.trim())
-  if (!lines.length) {
+  const lines = batchText.value.split('\n')
+  if (!batchText.value.trim()) {
     ElMessage.warning('请输入要导入的用户')
     return
   }
@@ -315,10 +321,11 @@ async function handleBatchImport() {
   const errors = []
 
   batchLoading.value = true
-  for (const line of lines) {
+  for (const [index, line] of lines.entries()) {
+    if (!line.trim()) continue
     const parts = line.trim().split(/\s+/)
     if (parts.length < 3) {
-      errors.push(`${line}: 格式错误（需要 账号 密码 席位 [代表团]）`)
+      errors.push("第 " + (index + 1) + " 行格式错误，需要账号、密码、席位和可选代表团")
       fail++
       continue
     }
@@ -331,7 +338,7 @@ async function handleBatchImport() {
       if (delegation) {
         delegationId = delegation.id
       } else {
-        errors.push(`${username}: 代表团"${delegationName}"不存在`)
+        errors.push("第 " + (index + 1) + " 行代表团不存在")
         fail++
         continue
       }
@@ -347,7 +354,7 @@ async function handleBatchImport() {
       })
       success++
     } catch (err) {
-      errors.push(`${username}: ${err.response?.data?.detail || '导入失败'}`)
+      errors.push("第 " + (index + 1) + " 行导入失败，请检查字段和重复账号")
       fail++
     }
   }

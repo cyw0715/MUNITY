@@ -1,5 +1,6 @@
 <template>
   <div class="home-page animate-fade-in">
+    <el-alert v-if="backupWarning" type="warning" :title="backupWarning" :closable="false" />
     <!-- 统计卡片 -->
     <div class="stat-grid">
       <div class="stat-card" @click="$router.push('/admin/committees')">
@@ -199,9 +200,13 @@
 </template>
 
 <script setup>
+import { ElAlert } from 'element-plus'
+import {
+  ElButton, ElCard, ElIcon, ElMessage, ElMessageBox,
+  ElRadioButton, ElRadioGroup, ElTooltip
+} from 'element-plus'
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import api from '../../api'
-import { ElMessage, ElMessageBox } from 'element-plus'
 import { OfficeBuilding, User, Plus, Monitor, Refresh } from '@element-plus/icons-vue'
 import { useWebSocket } from '../../composables/useWebSocket'
 
@@ -365,7 +370,19 @@ function formatBytes(bytes) {
   return `${val.toFixed(i > 0 ? 1 : 0)} ${units[i]}`
 }
 
+const backupWarning = ref('')
+async function fetchStatus() {
+  try {
+    const { data } = await api.get('/api/system/status')
+    backupWarning.value = data.last_error ? '自动快照失败，请检查磁盘和附件。最近成功时间 ' +
+      (data.last_save ? new Date(data.last_save).toLocaleString() : '暂无') :
+      (data.auto_save_enabled ? '' : '自动保存未运行')
+  } catch {
+    backupWarning.value = '无法获取自动保存状态'
+  }
+}
 async function fetchMonitor() {
+  fetchStatus()
   if (scope.value === 'realtime') return  // 实时模式由 WebSocket 推送驱动
   try {
     const res = await api.get(`/api/system/monitor?scope=${scope.value}`)
@@ -374,6 +391,7 @@ async function fetchMonitor() {
 }
 
 onMounted(async () => {
+  refreshTimer = setInterval(fetchMonitor, 30000)
   try {
     const [cRes, sRes] = await Promise.all([
       api.get('/api/admin/committees'),
@@ -383,8 +401,6 @@ onMounted(async () => {
     stats.value.staff = sRes.data.length
   } catch (e) { console.error(e) }
   fetchMonitor()
-  // 每30秒自动刷新当前数据（实时模式自动跳过）
-  refreshTimer = setInterval(fetchMonitor, 30000)
 })
 
 onUnmounted(() => {

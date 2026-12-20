@@ -31,6 +31,9 @@
 </template>
 
 <script setup>
+import {
+  ElCard, ElEmpty, ElTable, ElTableColumn, ElTag
+} from 'element-plus'
 import { ref, onMounted, onUnmounted } from 'vue'
 import api from '../../api'
 import { useWebSocket } from '../../composables/useWebSocket'

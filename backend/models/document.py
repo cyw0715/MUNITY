@@ -1,6 +1,6 @@
-from sqlalchemy import Column, Integer, String, Text, DateTime, JSON, Boolean, ForeignKey
+from sqlalchemy import Column, Integer, String, Text, JSON, Boolean, ForeignKey
 from datetime import datetime, timezone
-from database import Base
+from database import Base, UTCDateTime as DateTime
 
 
 class Document(Base):
@@ -17,6 +17,8 @@ class Document(Base):
     file_path = Column(String(500), nullable=True)
     signing_countries = Column(JSON, nullable=True)  # 签署国家列表（协定专用）
     secrecy = Column(String(20), default="public")  # public / secret（协定专用）
+    revision = Column(Integer, default=1, nullable=False)
+    previous_versions = Column(JSON, nullable=True)
     published = Column(Boolean, default=False)  # 是否已发布
     recalled = Column(Boolean, default=False)  # 是否已撤回
     endorsing_delegations = Column(JSON, nullable=True)  # 联署代表团ID列表

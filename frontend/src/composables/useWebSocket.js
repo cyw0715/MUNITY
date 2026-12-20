@@ -1,4 +1,4 @@
-import { ref, onMounted, onUnmounted } from 'vue'
+import { ref } from 'vue'
 import { useAuthStore } from '../stores/auth'
 import { ElNotification } from 'element-plus'
 
@@ -10,7 +10,7 @@ const isConnected = ref(false)
 // 当前 socket 对应的用户 id，用于识别「登出后换号登录」需要重建连接
 let connectedUserId = null
 // 强制刷新只响应一次，避免重复广播时叠加多个 reload 定时器
-let reloadScheduled = false
+let reloadScheduled = null
 
 /**
  * WebSocket 连接管理 composable
@@ -21,7 +21,7 @@ export function useWebSocket() {
   let baseUrl = ''
 
   function connect() {
-    if (ws && ws.readyState === WebSocket.OPEN) {
+    if (ws && ws.readyState <= WebSocket.OPEN) {
       if (connectedUserId === authStore.user?.id) return
       // 身份已变（登出后换号登录）：旧连接是上一个用户的，必须重建
       ws.close()
@@ -37,14 +37,17 @@ export function useWebSocket() {
 
     try {
       ws = new WebSocket(baseUrl)
+      const socket = ws
 
       ws.onopen = () => {
+        if (socket !== ws) return
         isConnected.value = true
         console.log('[WebSocket] 已连接')
         startHeartbeat()
       }
 
       ws.onmessage = (event) => {
+        if (socket !== ws) return
         try {
           const data = JSON.parse(event.data)
           if (data.type === 'pong') return
@@ -83,14 +86,13 @@ export function useWebSocket() {
           // 强制刷新 — 管理员在前端发布新版本后触发；先提示再刷新，
           // 留出几秒让人知道发生了什么（正在填写的内容会丢失）
           if (data.type === 'force_reload' && !reloadScheduled) {
-            reloadScheduled = true
             ElNotification({
               title: '系统已更新',
               message: '页面将在 3 秒后自动刷新',
               type: 'warning',
               duration: 3000
             })
-            setTimeout(() => window.location.reload(), 3000)
+            reloadScheduled = setTimeout(() => window.location.reload(), 3000)
           }
         } catch (e) {
           // 忽略非 JSON 消息
@@ -98,6 +100,7 @@ export function useWebSocket() {
       }
 
       ws.onclose = () => {
+        if (socket !== ws) return
         isConnected.value = false
         stopHeartbeat()
         // 自动重连
@@ -110,6 +113,7 @@ export function useWebSocket() {
       }
 
       ws.onerror = () => {
+        if (socket !== ws) return
         ws?.close()
       }
     } catch (e) {
@@ -118,14 +122,17 @@ export function useWebSocket() {
   }
 
   function disconnect() {
+    clearTimeout(reloadScheduled)
+    reloadScheduled = null
     if (reconnectTimer) {
       clearTimeout(reconnectTimer)
       reconnectTimer = null
     }
     stopHeartbeat()
     if (ws) {
-      ws.close()
+      const socket = ws
       ws = null
+      socket.close()
     }
     connectedUserId = null
     isConnected.value = false
@@ -185,10 +192,9 @@ let globalCleanup = null
  * 初始化全局 WebSocket 连接（在 App.vue 中调用）
  */
 export function initGlobalWebSocket() {
-  if (globalWs) return
+  if (globalWs) return globalWs
   const ws = useWebSocket()
-  // 延迟2秒连接，确保 auth store 已初始化
-  setTimeout(() => ws.connect(), 2000)
+  ws.connect()
   globalWs = ws
   globalCleanup = () => ws.disconnect()
   return ws

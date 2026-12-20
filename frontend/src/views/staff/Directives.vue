@@ -79,8 +79,12 @@
 </template>
 
 <script setup>
+import {
+  ElButton, ElCard, ElDialog, ElDivider, ElDropdown,
+  ElDropdownItem, ElDropdownMenu, ElEmpty, ElIcon, ElMessage,
+  ElTable, ElTableColumn, ElTag
+} from 'element-plus'
 import { ref, onMounted } from 'vue'
-import { ElMessage } from 'element-plus'
 import { ArrowDown } from '@element-plus/icons-vue'
 import api from '../../api'
 

@@ -125,8 +125,12 @@
 </template>
 
 <script setup>
+import {
+  ElButton, ElCard, ElCheckbox, ElDialog, ElDivider,
+  ElForm, ElFormItem, ElInput, ElMessage, ElMessageBox,
+  ElTable, ElTableColumn, ElTag, ElUpload
+} from 'element-plus'
 import { ref, computed, onMounted } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
 import api from '../../api'
 
 const committees = ref([])

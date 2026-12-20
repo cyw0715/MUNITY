@@ -54,6 +54,10 @@
 </template>
 
 <script setup>
+import {
+  ElButton, ElCard, ElDialog, ElDivider, ElEmpty,
+  ElIcon, ElInput
+} from 'element-plus'
 import { ref, onMounted, onUnmounted } from 'vue'
 import api from '../../api'
 import { Search } from '@element-plus/icons-vue'
@@ -92,10 +96,12 @@ onMounted(() => {
   loadData()
   const ws = useWebSocket()
   ws.on('updates_changed', loadData)
+  ws.on('documents_changed', loadData)
 })
 onUnmounted(() => {
   const ws = useWebSocket()
   ws.off('updates_changed', loadData)
+  ws.off('documents_changed', loadData)
 })
 </script>
 
