@@ -72,6 +72,9 @@
           <span>局势更新</span>
           <span v-if="notifications.updates" class="notif-dot" />
         </el-menu-item>
+        <el-menu-item index="/staff/inbox">
+          <el-icon><Tickets /></el-icon><span>待办中心</span>
+        </el-menu-item>
         <el-menu-item index="/staff/records">
           <el-icon><DataAnalysis /></el-icon>
           <span>会议记录</span>
@@ -203,6 +206,7 @@ const pageNames = {
   '/staff/documents': '文件管理',
   '/staff/document-types': '文件类型',
   '/staff/updates': '局势更新',
+  '/staff/inbox': '待办中心',
   '/staff/records': '会议记录',
   '/staff/archive': '存档/恢复',
   '/staff/timeline': '时间线',

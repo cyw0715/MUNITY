@@ -13,6 +13,9 @@
 
       <el-table :data="delegations" style="width: 100%">
         <el-table-column prop="name" label="代表团名称" />
+        <el-table-column label="检索缩写" width="150">
+          <template #default="{ row }"><el-button text type="primary" @click="setAlias(row)">{{ row.abbreviation || '设置缩写' }}</el-button></template>
+        </el-table-column>
         <el-table-column label="代表人数" width="120">
           <template #default="{ row }">
             {{ getMemberCount(row.id) }}
@@ -37,6 +40,7 @@
         <el-form-item label="代表团名称" prop="name">
           <el-input v-model="addForm.name" placeholder="例如：中国、美国、俄罗斯" />
         </el-form-item>
+        <el-form-item label="检索缩写"><el-input v-model="addForm.abbreviation" maxlength="32" placeholder="如 CHN" /></el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="addDialogVisible = false">取消</el-button>
@@ -106,6 +110,18 @@ function showAddDialog() {
 function showBatchDialog() {
   batchText.value = ''
   batchDialogVisible.value = true
+}
+
+async function setAlias(row) {
+  try {
+    const { value } = await ElMessageBox.prompt('供发言名单检索使用，留空清除', '设置缩写', {
+      inputValue: row.abbreviation || '', inputValidator: v => (v || '').length <= 32 || '最多 32 个字符'
+    })
+    await api.put('/api/staff/delegations/' + row.id + '/abbreviation', { abbreviation: value || '' })
+    await loadData()
+  } catch (e) {
+    if (e !== 'cancel' && e !== 'close') ElMessage.error('缩写保存失败')
+  }
 }
 
 async function handleAdd() {

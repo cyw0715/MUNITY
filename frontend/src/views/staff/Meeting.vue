@@ -7,11 +7,13 @@
         <p>动议管理 · 发言计时 · 议程控制</p>
       </div>
       <div class="header-actions">
+        <el-button @click="$router.push('/staff/records?tab=minutes')">主席纪要</el-button>
         <el-button v-if="hasFeature('agenda')" size="small" @click="showAgendaDialog">修改议程</el-button>
         <el-button type="primary" size="default" @click="showMotionDialog">新建动议</el-button>
       </div>
     </div>
 
+    <details v-if="rules" class="procedure"><summary>议事规则</summary>{{ rules }}</details>
     <!-- 顶部：当前议程 + 动议信息 -->
     <div class="status-bar">
       <div v-if="hasFeature('agenda')" class="status-item agenda-status">
@@ -30,7 +32,7 @@
 
     <el-row :gutter="16">
       <!-- 左列：计时器 -->
-      <el-col :span="14">
+      <el-col :xs="24" :sm="14">
         <div class="timer-card">
           <div class="timer-header">
             <h3>发言计时器</h3>
@@ -151,15 +153,14 @@
       </el-col>
 
       <!-- 右列：发言名单 -->
-      <el-col :span="10">
+      <el-col :xs="24" :sm="10">
         <div class="speakers-card">
           <div class="speakers-header">
             <h3>{{ store.isMainSpeakerMode ? '主发言名单' : '发言名单' }}</h3>
-            <el-button v-if="store.activeMotion || store.isMainSpeakerMode" type="primary" size="small" @click="showAddSpeakerDialog">
-              <el-icon><Plus /></el-icon> 添加
-            </el-button>
+            <span>{{ store.speakersList.length }} 项</span>
           </div>
 
+          <SpeakerQueue v-if="store.activeMotion || store.isMainSpeakerMode" :key="store.activeMotion?.id || 0" />
           <div v-if="store.speakersList.length" class="speakers-list">
             <draggable
               v-model="store.speakersList"
@@ -273,26 +274,6 @@
       </template>
     </el-dialog>
 
-    <!-- ===== 添加发言者对话框 ===== -->
-    <el-dialog v-model="addSpeakerDialogVisible" title="添加发言者" width="400px">
-      <el-form label-position="top">
-        <el-form-item label="代表团">
-          <el-select v-model="selectedDelegationId" placeholder="选择代表团" filterable style="width: 100%" @change="onDelegationChange">
-            <el-option v-for="d in store.delegations" :key="d.id" :label="d.name" :value="d.id" />
-          </el-select>
-        </el-form-item>
-        <el-form-item label="代表（可选）" v-if="selectedDelegationId">
-          <el-select v-model="selectedDelegateId" placeholder="留空则由该代表团整体发言" filterable clearable style="width: 100%">
-            <el-option v-for="m in filteredDelegates" :key="m.id" :label="m.seat + (m.is_leader ? ' (阁首)' : '')" :value="m.id" />
-          </el-select>
-        </el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button @click="addSpeakerDialogVisible = false">取消</el-button>
-        <el-button type="primary" :loading="addLoading" @click="handleAddSpeaker">添加</el-button>
-      </template>
-    </el-dialog>
-
     <!-- ===== 议程修改对话框 ===== -->
     <el-dialog v-model="agendaDialogVisible" title="修改议程" width="600px">
       <!-- 上半：选择现有议程 -->
@@ -338,6 +319,7 @@
 </template>
 
 <script setup>
+import SpeakerQueue from '../../components/SpeakerQueue.vue'
 import {
   ElAlert, ElButton, ElCol, ElDialog, ElDivider,
   ElEmpty, ElForm, ElFormItem, ElIcon, ElInput,
@@ -353,6 +335,7 @@ import draggable from 'vuedraggable'
 import { resolveMotionTypes, splitMotionTypeOptions, BUILTIN_TYPES } from '../../constants/motionTypes'
 
 const store = useMeetingStore()
+const rules = ref('')
 const motionTypesConfig = ref([])  // 本委员会启用的全部动议类型（内置+自定义）
 const BUILTIN_KEYS = ['moderated_caucus', 'unmoderated_caucus', 'free_caucus']
 const BUILTIN_LABELS = { moderated_caucus: '有主持核心磋商', unmoderated_caucus: '自由辩论', free_caucus: '自由磋商' }
@@ -361,6 +344,7 @@ const BUILTIN_LABELS = { moderated_caucus: '有主持核心磋商', unmoderated_
 async function loadMotionTypesConfig() {
   try {
     const { data } = await api.get('/api/staff/committee')
+    rules.value = data.procedure_rules || ''
     motionTypesConfig.value = resolveMotionTypes(data.motion_types, data.motion_types_configured)
   } catch (e) {}
 }
@@ -412,8 +396,6 @@ function onMotionTypeChange(newType) {
 // 对话框状态
 const motionDialogVisible = ref(false)
 const motionLoading = ref(false)
-const addSpeakerDialogVisible = ref(false)
-const addLoading = ref(false)
 const agendaDialogVisible = ref(false)
 const selectedAgendaId = ref(null)
 const newAgendaTitle = ref('')
@@ -422,9 +404,6 @@ const newAgendaParentId = ref(null)
 const motionForm = ref({ type: 'moderated_caucus', topic: '', unit_duration: 60, total_duration: 300 })
 const motionProposerDelegation = ref(null)
 const motionProposerDelegate = ref(null)
-const selectedDelegationId = ref(null)
-const selectedDelegateId = ref(null)
-
 // 主发言名单的单位时长（抬头栏右侧可调），与 store 保持同步
 const unitDurationInput = ref(60)
 watch(() => store.mainUnitDuration, (v) => { unitDurationInput.value = v }, { immediate: true })
@@ -445,10 +424,6 @@ function getMotionTypeLabel(type) {
 const levelTags = ['success', 'warning', 'danger', 'info', '']
 
 // 计算属性
-const filteredDelegates = computed(() => {
-  if (!selectedDelegationId.value) return []
-  return store.allDelegates.filter(d => d.delegation_id === selectedDelegationId.value)
-})
 const filteredProposers = computed(() => {
   if (!motionProposerDelegation.value) return []
   return store.allDelegates.filter(d => d.delegation_id === motionProposerDelegation.value)
@@ -465,7 +440,7 @@ function getSpeakerColor(name) {
   return delegationColors[name]
 }
 
-function onDelegationChange() { selectedDelegateId.value = null }
+
 function onMotionProposerDelegationChange() { motionProposerDelegate.value = null }
 
 function showAgendaDialog() {
@@ -564,23 +539,6 @@ async function handleEndSpeaker() {
   await store.endSpeaker()
 }
 
-// 添加发言者
-async function showAddSpeakerDialog() {
-  selectedDelegationId.value = null
-  selectedDelegateId.value = null
-  await store.loadDelegates()
-  addSpeakerDialogVisible.value = true
-}
-
-async function handleAddSpeaker() {
-  // 代表可留空：只选代表团时，视为该代表团整体发言
-  if (!selectedDelegationId.value) { ElMessage.warning('请选择代表团'); return }
-  addLoading.value = true
-  const ok = await store.addSpeaker(selectedDelegationId.value, selectedDelegateId.value)
-  addLoading.value = false
-  if (ok) addSpeakerDialogVisible.value = false
-}
-
 onMounted(() => {
   store.loadFullState()
   loadMotionTypesConfig()
@@ -593,6 +551,8 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
+.procedure { white-space: pre-wrap; overflow-wrap: anywhere; background:white; padding:12px; margin-bottom:12px; border-radius:10px; }
+.procedure summary { cursor:pointer; color:var(--brand-primary); }
 .meeting-page { max-width: 1200px; margin: 0 auto; }
 
 .page-header {
@@ -601,7 +561,7 @@ onUnmounted(() => {
 }
 .page-header h2 { font-size: 20px; font-weight: 700; color: #0f172a; margin: 0; }
 .page-header p { font-size: 13px; color: #64748b; margin: 2px 0 0; }
-.header-actions { display: flex; gap: 8px; }
+.header-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 
 /* 状态栏 */
 .status-bar {

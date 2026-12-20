@@ -4,7 +4,7 @@
       <template #header>
         <div class="card-header">
           <span>委员会管理</span>
-          <el-button type="primary" @click="showAddDialog">创建委员会</el-button>
+          <div><SetupWorkbook @imported="loadCommittees" /> <el-button type="primary" @click="showAddDialog">创建委员会</el-button></div>
         </div>
       </template>
 
@@ -111,6 +111,7 @@
 
     <!-- 复制委员会对话框 -->
     <el-dialog v-model="copyDialogVisible" title="复制委员会" width="400px">
+      <p>复制功能、规则、计时和类型配置，不复制人员、历史记录及上传文件。</p>
       <el-form :model="copyForm" :rules="copyRules" ref="copyFormRef">
         <el-form-item label="新委员会名称" prop="name">
           <el-input v-model="copyForm.name" :placeholder="copySourceName + ' - 副本'" />
@@ -125,6 +126,7 @@
 </template>
 
 <script setup>
+import SetupWorkbook from '../../components/SetupWorkbook.vue'
 import {
   ElButton, ElCard, ElCheckbox, ElDialog, ElDivider,
   ElForm, ElFormItem, ElInput, ElMessage, ElMessageBox,

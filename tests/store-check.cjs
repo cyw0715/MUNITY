@@ -15,7 +15,7 @@ const api={
   async put(url,data){sent.push({url,data})}
 }
 let now=0
-const context={Date:{now:()=>now},ref:vue.ref,computed:vue.computed,defineStore:pinia.defineStore,api,
+const context={crypto:require('node:crypto'),Date:{now:()=>now},ref:vue.ref,computed:vue.computed,defineStore:pinia.defineStore,api,
   ElMessage:{warning(){},error(msg){throw Error(msg)}},
   setInterval(fn,ms){ticks.set(ms,fn);return ms},clearInterval(ms){ticks.delete(ms)}}
 vm.runInNewContext(source.replace(/^import .+$/gm,'').replace('export const useMeetingStore','this.useMeetingStore'),context)

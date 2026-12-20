@@ -84,7 +84,8 @@ import {
   ElDropdownItem, ElDropdownMenu, ElEmpty, ElIcon, ElMessage,
   ElTable, ElTableColumn, ElTag
 } from 'element-plus'
-import { ref, onMounted } from 'vue'
+import { ref, onMounted, onUnmounted } from 'vue'
+import { useWebSocket } from '../../composables/useWebSocket'
 import { ArrowDown } from '@element-plus/icons-vue'
 import api from '../../api'
 
@@ -128,5 +129,7 @@ async function updateStatus(id, status) {
   }
 }
 
-onMounted(loadDirectives)
+const ws=useWebSocket()
+onMounted(() => { loadDirectives(); ws.on('inbox_changed',loadDirectives) })
+onUnmounted(() => ws.off('inbox_changed',loadDirectives))
 </script>

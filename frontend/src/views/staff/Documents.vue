@@ -32,6 +32,9 @@
           </template>
         </el-table-column>
         <el-table-column prop="title" label="标题" min-width="180" show-overflow-tooltip />
+        <el-table-column label="内部审核" width="100">
+          <template #default="{ row }">{{ row.review || '—' }}</template>
+        </el-table-column>
         <el-table-column label="联署" min-width="120" align="center">
           <template #default="{ row }">
             <template v-if="row.endorsements_info?.length">
@@ -486,6 +489,7 @@ onMounted(() => {
   const ws = useWebSocket()
   ws.on('documents_changed', loadData)
   ws.on('updates_changed', loadData)
+  ws.on('inbox_changed', loadData)
   // 兜底：每 30 秒自动刷新
   pollTimer.value = setInterval(loadData, 30000)
 })
@@ -493,6 +497,7 @@ onUnmounted(() => {
   const ws = useWebSocket()
   ws.off('documents_changed', loadData)
   ws.off('updates_changed', loadData)
+  ws.off('inbox_changed', loadData)
   if (pollTimer.value) clearInterval(pollTimer.value)
 })
 </script>

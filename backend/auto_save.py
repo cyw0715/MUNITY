@@ -49,7 +49,20 @@ def load_snapshot(path):
     if not isinstance(state, dict) or state.get("format") != 2:
         raise ValueError("旧版或未知快照不能自动覆盖数据库，请用旧版本导出或恢复数据库备份")
     expected = state.pop("checksum")
-    if digest(canonical(state)) != expected or set(state["tables"]) != set(Base.metadata.tables):
+    if digest(canonical(state)) != expected:
+        raise ValueError("快照校验失败")
+    tables = state["tables"]
+    added = {"chair_minutes", "chair_reviews", "chair_inquiries"}
+    if set(tables) == set(Base.metadata.tables) - added:
+        for key in added:
+            tables[key] = []
+        for speech in tables["speech_records"]:
+            speech["main_run"] = None
+        for group in tables["delegations"]:
+            group["abbreviation"] = None
+        for committee in tables["committees"]:
+            committee["procedure_rules"] = None
+    if set(tables) != set(Base.metadata.tables):
         raise ValueError("快照校验或数据库结构不匹配")
     return state
 

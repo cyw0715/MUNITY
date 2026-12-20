@@ -1,9 +1,10 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from datetime import datetime
 
 
 class DelegationBase(BaseModel):
     name: str
+    abbreviation: str | None = Field(default=None, max_length=32)
 
 
 class DelegationCreate(DelegationBase):
@@ -12,6 +13,7 @@ class DelegationCreate(DelegationBase):
 
 class DelegationOut(BaseModel):
     id: int
+    abbreviation: str | None = None
     name: str
     committee_id: int
     created_at: datetime

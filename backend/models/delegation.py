@@ -8,6 +8,7 @@ class Delegation(Base):
     __tablename__ = "delegations"
 
     id = Column(Integer, primary_key=True, index=True)
+    abbreviation = Column(String(32), nullable=True)
     name = Column(String(100), nullable=False)
     committee_id = Column(Integer, ForeignKey("committees.id"), nullable=False)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))

@@ -1,3 +1,4 @@
+from models.workspace import Minute, Inquiry, Review
 from models.user import User
 from models.committee import Committee
 from models.delegation import Delegation
@@ -13,7 +14,7 @@ from models.vote import Vote, VoteRecord
 from models.async_message import AsyncMessage
 
 __all__ = [
-    "User", "Committee", "Delegation", "AgendaItem",
+    "Minute", "Inquiry", "Review", "User", "Committee", "Delegation", "AgendaItem",
     "Motion", "SpeakerEntry", "Directive", "Document",
     "Update", "SpeechRecord", "RollCall", "Timeline",
     "Vote", "VoteRecord", "AsyncMessage"

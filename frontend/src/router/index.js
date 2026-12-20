@@ -40,6 +40,7 @@ const routes = [
       { path: 'directives', name: 'StaffDirectives', component: () => import('../views/staff/Directives.vue'), meta: { feature: 'directives' } },
       { path: 'documents', name: 'StaffDocuments', component: () => import('../views/staff/Documents.vue') },
       { path: 'updates', name: 'StaffUpdates', component: () => import('../views/staff/Updates.vue'), meta: { feature: 'updates' } },
+      { path: 'inbox', name: 'StaffInbox', component: () => import('../views/staff/Inbox.vue') },
       { path: 'records', name: 'StaffRecords', component: () => import('../views/staff/Records.vue') },
       { path: 'archive', name: 'StaffArchive', component: () => import('../views/staff/Archive.vue') },
       { path: 'timeline', name: 'StaffTimeline', component: () => import('../views/staff/Timeline.vue'), meta: { feature: 'timeline' } }

@@ -1,7 +1,15 @@
 <template>
   <div class="animate-fade-in">
     <el-alert v-if="loadError" type="warning" :title="loadError" />
+    <div class="report">
+      <strong>会议报告</strong>
+      <el-checkbox v-model="internal">内部完整版（含主席纪要、发言正文、未公开文件信息和指令）</el-checkbox>
+      <el-button v-for="(label,fmt) in formats" :key="fmt" :loading="exporting===fmt" :disabled="!!exporting" @click="download(fmt)">导出 {{ label }}</el-button>
+    </div>
     <el-tabs v-model="activeTab">
+      <el-tab-pane label="主席纪要与语音转写" name="minutes" lazy>
+        <ChairMinutes :active="activeTab==='minutes'" />
+      </el-tab-pane>
       <el-tab-pane label="发言历史" name="speech">
         <el-row :gutter="16">
           <el-col :span="12">
@@ -134,15 +142,33 @@
 </template>
 
 <script setup>
+import { useRoute } from 'vue-router'
+import ChairMinutes from '../../components/ChairMinutes.vue'
+import { exportFile } from '../../utils/exportFile'
 import {
-  ElAlert, ElButton, ElCard, ElCol, ElDialog,
+  ElAlert, ElButton, ElCheckbox, ElMessage, ElMessageBox, ElCard, ElCol, ElDialog,
   ElEmpty, ElRow, ElTabPane, ElTable, ElTableColumn,
   ElTabs, ElTag
 } from 'element-plus'
 import { ref, computed, onMounted } from 'vue'
 import api from '../../api'
 
-const activeTab = ref('speech')
+const activeTab = ref(useRoute().query.tab === 'minutes' ? 'minutes' : 'speech')
+const internal = ref(false)
+const exporting = ref('')
+const formats = {docx:'Word',xlsx:'Excel',pdf:'PDF'}
+async function download(fmt) {
+  const full = internal.value
+  if (full) {
+    try { await ElMessageBox.confirm('此报告含非公开会务信息，仅限内部保管，确认导出？','内部报告') }
+    catch { return }
+  }
+  exporting.value = fmt
+  try {
+    await exportFile('/api/staff/report/'+fmt, (full?'内部-':'')+'会议报告.'+fmt, {internal:full})
+  } catch { ElMessage.error('生成报告失败，请稍后重试') }
+  finally { exporting.value='' }
+}
 const speechStats = ref([])
 const speechRecords = ref([])
 const directives = ref([])
@@ -251,3 +277,10 @@ async function loadData() {
 
 onMounted(loadData)
 </script>
+
+<style scoped>
+.report { padding:12px; background:white; border-radius:10px; display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:10px; }
+.report :deep(.el-checkbox) { white-space:normal; height:auto; margin:0; }
+.report :deep(.el-checkbox__label) { line-height:1.5; }
+.report :deep(.el-button) { margin:0; }
+</style>

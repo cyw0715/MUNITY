@@ -35,6 +35,7 @@ export const useMeetingStore = defineStore('meeting', () => {
 
   // 本地时钟
   let interval = null
+  let mainRun
   let isControlling = false
   let version
   let epoch = 0
@@ -395,7 +396,10 @@ export const useMeetingStore = defineStore('meeting', () => {
       showSpeaker(speaker)
       unitRemaining.value = id ? activeMotion.value.unit_duration : mainUnitDuration.value
       elapsedSeconds.value = 0
-      if (!id) totalRemaining.value = 0
+      if (!id) {
+        mainRun = undefined
+        totalRemaining.value = 0
+      }
       else {
         if (response?.data?.timer) applyTimerSync(response.data.timer, true)
         await loadSpeakers()
@@ -445,7 +449,14 @@ export const useMeetingStore = defineStore('meeting', () => {
         if (token !== epoch) return
         await loadSpeakers()
         if (currentSpeaker.value) return
-      } else showSpeaker(null)
+      } else {
+        mainRun ??= crypto.randomUUID()
+        await api.put('/api/staff/main-speakers/' + currentSpeaker.value.id + '/end', {
+          run: mainRun, duration: elapsedSeconds.value
+        })
+        if (token !== epoch || !currentSpeaker.value || key !== speakerKey(currentSpeaker.value)) return
+        showSpeaker(null)
+      }
       elapsedSeconds.value = 0
       unitRemaining.value = activeMotion.value?.unit_duration ?? mainUnitDuration.value
       if (activeMotion.value) await loadTimerState()

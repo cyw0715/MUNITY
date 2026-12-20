@@ -10,6 +10,7 @@ import os
 from config import DATA_DIR
 import uuid
 from database import get_db
+from models.workspace import Review, source_key
 from models.user import User
 from models.committee import Committee
 from models.delegation import Delegation
@@ -322,7 +323,7 @@ def create_delegation(
     db: Session = Depends(get_db)
 ):
     committee_id = get_staff_committee(current_user)
-    delegation = Delegation(name=data.name, committee_id=committee_id)
+    delegation = Delegation(name=data.name, abbreviation=data.abbreviation, committee_id=committee_id)
     db.add(delegation)
     db.commit()
     db.refresh(delegation)
@@ -611,6 +612,7 @@ def get_committee_info(current_user: User = Depends(require_role("staff")), db: 
         "logo_icon": committee.logo_icon,
         "logo_image": committee.logo_image,
         "display_title": committee.display_title,
+        "procedure_rules": committee.procedure_rules or "",
         "motion_types": committee.motion_types or [],
         "motion_types_configured": bool(committee.motion_types_configured),
         "document_types": resolve_document_types(committee),
@@ -1770,7 +1772,7 @@ def list_directives(current_user: User = Depends(require_feature("directives", "
 
 
 @router.put("/directives/{directive_id}/status")
-def update_directive_status(
+async def update_directive_status(
     directive_id: int,
     status: str,
     current_user: User = Depends(require_feature("directives", "staff")),
@@ -1783,8 +1785,18 @@ def update_directive_status(
     ).first()
     if not directive:
         raise HTTPException(status_code=404, detail="指令不存在")
+    if status not in {"unread", "pending_simulate", "simulated", "no_simulate"}:
+        raise HTTPException(400, "指令状态无效")
+    review = db.query(Review).filter_by(committee_id=committee_id, source=source_key("directive", directive)).first()
+    if review and review.owner and review.owner != current_user.username:
+        raise HTTPException(409, "请先在待办中心协调移交")
+    if review:
+        review.version += 1
+        review.decision = None
     directive.status = status
     db.commit()
+    from services.websocket_manager import ws_manager
+    await ws_manager.send_to_committee_staff(committee_id, {"type": "inbox_changed"}, db)
     return {"message": "更新成功"}
 
 
@@ -1800,6 +1812,7 @@ def list_documents(
     docs = db.query(Document).filter(Document.committee_id == committee_id).order_by(Document.created_at.desc()).all()
     
     groups = {g.id: g for g in db.query(Delegation).filter(Delegation.committee_id == committee_id)}
+    reviews = {r.source: r for r in db.query(Review).filter_by(committee_id=committee_id)}
     result = []
     for d in docs:
         # 如果有关键字，先检查是否匹配
@@ -1833,7 +1846,7 @@ def list_documents(
                     "updated_at": edata.get("updated_at", "")
                 })
         result.append({
-            "id": d.id,
+            "id": d.id, "review": review.decision if (review := reviews.get(source_key("document", d))) else None,
             "type": "document", "revision": d.revision,
             "committee_id": d.committee_id,
             "delegation_id": d.delegation_id,

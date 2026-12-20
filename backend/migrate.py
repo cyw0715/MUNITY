@@ -8,11 +8,12 @@ from database import engine
 from models import User  # importing models registers all tables
 from config import DATA_DIR
 
-VERSION = 2
+VERSION = 3
 # Only additive changes with defined defaults can be applied to existing tables.
 ADDITIONS = {
+    "delegations": {"abbreviation": "TEXT"},
     "committees": {
-        "main_unit_duration": "INTEGER DEFAULT 60", "logo_icon": "TEXT",
+        "procedure_rules": "TEXT", "main_unit_duration": "INTEGER DEFAULT 60", "logo_icon": "TEXT",
         "logo_image": "TEXT", "display_title": "TEXT",
         "motion_types": "JSON DEFAULT '[]'", "document_types": "JSON DEFAULT '[]'",
         "motion_types_configured": "BOOLEAN NOT NULL DEFAULT 0",
@@ -25,7 +26,7 @@ ADDITIONS = {
             "timer_running", "timer_unit_remaining", "timer_total_remaining", "timer_elapsed")},
     },
     "main_speakers": {"content": "TEXT"},
-    "speech_records": {"speaker_id": "INTEGER", "delegate_id": "INTEGER", "content": "TEXT"},
+    "speech_records": {"main_run": "TEXT", "speaker_id": "INTEGER", "delegate_id": "INTEGER", "content": "TEXT"},
     "updates": {"source_document_id": "INTEGER", "withdrawn": "INTEGER NOT NULL DEFAULT 0"},
     "async_messages": {"batch_id": "TEXT", "receiver_ids": "TEXT DEFAULT '[]'",
                        "receiver_delegation_ids": "TEXT DEFAULT '[]'", "read_by": "TEXT DEFAULT '[]'"},
@@ -67,6 +68,11 @@ def upgrade(db=engine):
                 if not ddl:
                     raise RuntimeError(f"未识别的旧表结构 {table.name}.{column.name}，已停止升级")
                 conn.exec_driver_sql(f'ALTER TABLE "{table.name}" ADD COLUMN "{column.name}" {ddl}')
+        # v3 only adds columns and tables. Never replay v2 timer and publication repairs.
+        if current == 2:
+            conn.exec_driver_sql(f"PRAGMA user_version={VERSION}")
+            conn.commit()
+            return
         for sql in (
             "DELETE FROM staff_committees WHERE id NOT IN (SELECT MIN(id) FROM staff_committees GROUP BY staff_id, committee_id)",
             "CREATE UNIQUE INDEX IF NOT EXISTS uq_staff_pair ON staff_committees(staff_id, committee_id)",

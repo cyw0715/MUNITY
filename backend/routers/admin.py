@@ -66,6 +66,8 @@ def delete_staff(
     # 复用请求会话，避免另开连接与自身写事务抢 SQLite 写锁。
     from sqlalchemy import text
     db.execute(text("DELETE FROM staff_committees WHERE staff_id = :sid"), {"sid": staff_id})
+    from models import Review
+    db.query(Review).filter_by(owner=staff.username).update({Review.owner: None, Review.version: Review.version + 1})
     db.delete(staff)
     db.commit()
     ws_manager.forget_user(staff_id)
@@ -173,15 +175,17 @@ def copy_committee(
     current_user: User = Depends(require_role("admin")),
     db: Session = Depends(get_db)
 ):
-    """复制委员会（仅复制名称和功能配置）"""
+    """复制委员会（仅配置，不复制会议历史、人员或上传文件）"""
     source = db.query(Committee).filter(Committee.id == committee_id).first()
     if not source:
         raise HTTPException(status_code=404, detail="委员会不存在")
 
-    new_committee = Committee(
-        name=data.name,
-        features=source.features.copy() if source.features else []
-    )
+    name = data.name.strip()
+    if not name or len(name) > 100 or db.query(Committee.id).filter_by(name=name).first():
+        raise HTTPException(400, "新名称无效或已存在")
+    fields = ("features", "procedure_rules", "main_unit_duration", "motion_types", "motion_types_configured",
+              "document_types", "document_types_configured", "logo_icon", "display_title")
+    new_committee = Committee(name=name, **{k: getattr(source, k) for k in fields})
     db.add(new_committee)
     db.commit()
     db.refresh(new_committee)
@@ -198,6 +202,9 @@ def delete_committee(
     if not committee:
         raise HTTPException(status_code=404, detail="委员会不存在")
 
+    from models import Review, Inquiry, Minute
+    for model in (Review, Inquiry, Minute):
+        db.query(model).filter_by(committee_id=committee_id).delete()
     # 删除关联数据（按依赖顺序）
     from models import Delegation, User, Motion, SpeakerEntry, RollCall, AgendaItem, Directive, Document, Update, SpeechRecord
     from models.timeline import Timeline
@@ -321,6 +328,9 @@ def assign_staff_to_committees(
         if cid not in found_ids:
             raise HTTPException(status_code=404, detail=f"委员会不存在 (id={cid})")
     
+    from models import Review
+    db.query(Review).filter(Review.owner == staff.username, ~Review.committee_id.in_(data.committee_ids)).update(
+        {Review.owner: None, Review.version: Review.version + 1}, synchronize_session=False)
     # 先清空旧关联（复用请求会话，避免与自身写事务争抢 SQLite 写锁）
     from sqlalchemy import text
     db.execute(text("DELETE FROM staff_committees WHERE staff_id = :sid"), {"sid": staff_id})

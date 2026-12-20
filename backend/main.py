@@ -6,6 +6,10 @@ from database import engine, SessionLocal
 from models import User
 from services import hash_password, require_role, validate_password_strength
 from routers import auth_router, admin_router, staff_router, delegate_router
+from routers.chair import router as chair_router
+from routers.inbox import router as inbox_router
+from routers.setup import router as setup_router
+from routers.report import router as report_router
 from routers.vote import router as vote_router
 from routers.async_message import router as async_message_router
 from config import (
@@ -94,6 +98,10 @@ app.include_router(admin_router)
 app.include_router(staff_router)
 app.include_router(delegate_router)
 app.include_router(vote_router)
+app.include_router(chair_router)
+app.include_router(inbox_router)
+app.include_router(setup_router)
+app.include_router(report_router)
 app.include_router(async_message_router)
 
 

@@ -12,6 +12,7 @@
       </div>
     </div>
 
+    <ChairMail />
     <!-- 消息列表 -->
     <div class="msg-card">
       <div v-if="loading" class="loading-state">
@@ -77,6 +78,7 @@
 </template>
 
 <script setup>
+import ChairMail from '../../components/ChairMail.vue'
 import {
   ElButton, ElDialog, ElDivider, ElIcon, ElMessage,
   ElTag
