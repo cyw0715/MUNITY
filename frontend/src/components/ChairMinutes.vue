@@ -11,15 +11,13 @@
         <el-select v-model="language" style="width:135px" :disabled="!!recognizer" aria-label="转写语言">
           <el-option v-for="(label,id) in languages" :key="id" :value="id" :label="label" />
         </el-select>
-        <el-checkbox v-if="canLocal" v-model="offline" :disabled="!!recognizer || !Speech">浏览器离线识别</el-checkbox>
-        <el-button v-if="!recognizer" type="primary" plain :disabled="(!Speech && !useLocal) || !room || saving" @click="start">开始语音转文字</el-button>
+        <el-button v-if="!recognizer" type="primary" plain :disabled="!Speech || !room || saving" @click="start">开始语音转文字</el-button>
         <el-button v-else type="danger" :disabled="stopping" @click="stop">{{ stopping?'正在结束…':'停止转写' }}</el-button>
       </div>
-      <p v-if="useLocal">首次使用需联网加载本站语音模型（每种语言约 40–45 MB）。音频只在此浏览器处理，不会上传。请校对后再保存。</p>
-      <p v-else-if="!Speech">此浏览器不支持语音识别，可手动输入或粘贴文字。</p>
+      <p v-if="!Speech">此浏览器不支持语音识别，可手动输入或粘贴文字。</p>
       <p v-else>手动开启。浏览器可能联网处理语音，MUNITY 不保存音频。请校对后再保存。</p>
       <el-alert v-if="warning" :title="warning" type="warning" :closable="false" />
-      <div v-if="recognizer" role="status" class="live">{{ interim || (stopping?'正在接收最后一段…':phase || '正在听写…') }}</div>
+      <div v-if="recognizer" role="status" class="live">{{ interim || (stopping?'正在接收最后一段…':'正在听写…') }}</div>
       <el-input type="textarea" :rows="10" v-model="draft.content" placeholder="记录发言、决定或后续行动。识别结果会追加到这里，可直接校对。" :disabled="saving" />
       <div class="tools">
         <small>{{ draft.content.length }} / 30000 字 · 仅本会场学团可见</small>
@@ -43,8 +41,7 @@
 <script setup>
 import { computed, ref, shallowRef, onMounted, onUnmounted, watch } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
-import { localSpeech, supportsLocal } from '../utils/localSpeech'
-import { ElCheckbox,ElAlert,ElButton,ElCard,ElEmpty,ElInput,ElSelect,ElOption,ElMessage,ElMessageBox } from 'element-plus'
+import { ElAlert,ElButton,ElCard,ElEmpty,ElInput,ElSelect,ElOption,ElMessage,ElMessageBox } from 'element-plus'
 import api from '../api'
 import { useWebSocket } from '../composables/useWebSocket'
 import { useMeetingStore } from '../stores/meeting'
@@ -57,9 +54,6 @@ const store=useMeetingStore(), ws=useWebSocket()
 const empty=()=>({topic:'',speaker:'',content:'',version:0})
 const draft=ref(empty())
 const filtered=computed(()=>entries.value.filter(e=>[e.topic,e.speaker,e.content].join(' ').toLowerCase().includes(query.value.toLowerCase())))
-const offline=ref(!Speech), phase=ref('')
-const canLocal=computed(()=>supportsLocal(language.value))
-const useLocal=computed(()=>canLocal.value && offline.value)
 let disposed=false, stopTimer, startTimer, seq=0
 function reset(){editId.value=null; draft.value=empty(); warning.value=''}
 function edit(entry){
@@ -108,7 +102,6 @@ function release(r){
   if(recognizer.value!==r)return
   clearTimeout(stopTimer)
   clearTimeout(startTimer)
-  phase.value=''
   interim.value=''
   recognizer.value=null
   stopping.value=false
@@ -122,9 +115,7 @@ function abort(){
 }
 async function start(){
   try{
-    const notice=useLocal.value
-      ? '浏览器需联网加载本站的语音模型。请先取得参会者同意，模型就绪后才会使用麦克风。音频仅在本机处理，只有确认保存才提交文字。'
-      : '浏览器可能将麦克风音频发送给其在线识别服务。请先取得参会者同意，涉密议题建议手动记录。仅确认保存后才会将文字提交给 MUNITY。'
+    const notice='浏览器可能将麦克风音频发送给其在线识别服务。请先取得参会者同意，涉密议题建议手动记录。仅确认保存后才会将文字提交给 MUNITY。'
     await ElMessageBox.confirm(notice,'开启麦克风与语音转写',{confirmButtonText:'同意并开始',cancelButtonText:'取消'})
   }catch{return}
   if(disposed || document.hidden || !props.active || recognizer.value || saving.value)return
@@ -137,7 +128,7 @@ async function start(){
       receivedText=true
       draft.value.content+=(draft.value.content?'\n':'')+words
     }
-    const hint=canLocal.value && !useLocal.value?'，可勾选“浏览器离线识别”重试':'，请检查麦克风后重试'
+    const hint='，请检查麦克风和网络，或改用手动记录'
     function ended(r){
       if(recognizer.value!==r)return
       if(interim.value.trim()){
@@ -145,17 +136,6 @@ async function start(){
         warning.value='末段只有临时识别结果，已保留到草稿，请仔细校对'
       }else if(!receivedText)warning.value='本次未收到识别文字'+hint
       release(r)
-    }
-    if(useLocal.value){
-      const r=localSpeech(language.value,{
-        status:text=>{phase.value=text},
-        partial:text=>{interim.value=text},
-        result:append,
-        error:message=>{warning.value=message;release(r)},
-        end:()=>ended(r)
-      })
-      recognizer.value=r
-      return r.start()
     }
     const r=new Speech()
     recognizer.value=r
