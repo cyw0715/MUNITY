@@ -8,13 +8,13 @@
     </div>
     <form class="search" @submit.prevent="byName">
       <el-input v-model="term" placeholder="团名 / 拼音首字母 / 缩写 / 席位" clearable aria-label="搜索发言人" />
-      <el-button native-type="submit" type="primary" :loading="busy">加入</el-button>
+      <el-button native-type="submit" type="primary" :disabled="loading || !data.committee_id" :loading="busy">加入</el-button>
     </form>
     <div class="tools">
       <el-checkbox v-model="present">仅出席</el-checkbox>
       <el-checkbox v-model="individual">按席位</el-checkbox>
       <el-button text type="primary" @click="multi = !multi; picked = []">{{ multi ? '取消多选' : '批量选择' }}</el-button>
-      <el-button text @click="load">刷新</el-button>
+      <el-button text :disabled="loading || busy" @click="load">刷新</el-button>
     </div>
     <div class="choices">
       <button v-for="c in visible" :key="c.key" :disabled="busy" :class="{ picked: picked.includes(c.key), queued: c.count }"
@@ -39,7 +39,7 @@ import api from '../api'
 
 const store = useMeetingStore()
 const term = ref(''), picked = ref([]), data = ref({ people: [], groups: [] })
-const busy = ref(false), loading = ref(false), multi = ref(false), present = ref(false), individual = ref(false)
+const busy = ref(false), loading = ref(true), multi = ref(false), present = ref(false), individual = ref(false)
 const pending = computed(() => store.speakersList.filter(s => !s.has_spoken))
 const waiting = computed(() => pending.value.filter(s => s.id !== store.currentSpeaker?.id))
 const room = computed(() => store.activeMotion?.total_duration > 0
@@ -81,12 +81,13 @@ async function choose(c) {
   picked.value = picked.value.includes(c.key) ? picked.value.filter(k => k !== c.key) : [...picked.value,c.key]
 }
 function byName() {
+  if (loading.value || !data.value.committee_id) return
   const {result,error} = resolveNames(term.value, choices.value)
   if (error) return ElMessage.warning(error)
   if (result.length) commit(result)
 }
 async function commit(rows) {
-  if (busy.value || !rows.length) return
+  if (busy.value || loading.value || !rows.length) return
   busy.value = true
   const motion_id = store.activeMotion?.id ?? null
   try {
